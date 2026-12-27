@@ -1123,14 +1123,14 @@ fn normalize_turkish_prompt(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         let c = match ch {
-            'İ' | 'I' => 'i',
-            'ı' => 'ı',
+            'İ' => 'i',
+            'I' | 'ı' => 'ı',
             'Ç' => 'ç',
             'Ğ' => 'ğ',
             'Ö' => 'ö',
             'Ş' => 'ş',
             'Ü' => 'ü',
-            '?' | '!' | '.' | ',' => continue,
+            '?' | '!' | '.' | ',' => ' ',
             _ => ch.to_ascii_lowercase(),
         };
         out.push(c);
@@ -1326,6 +1326,9 @@ impl GptModel {
 
         let inv_bsz = 1.0 / (bsz as f32);
         let grad_norm = (total_grads.norm_sq().sqrt() as f32) * inv_bsz;
+        if !grad_norm.is_finite() {
+            return self.last_loss;
+        }
         let max_norm = 1.0f32;
         let g_scale = if grad_norm > max_norm {
             inv_bsz * (max_norm / grad_norm)
@@ -1334,11 +1337,11 @@ impl GptModel {
         };
 
         self.step_num += 1;
-        let t = self.step_num as i32;
+        let t = self.step_num.min(i32::MAX as u64) as i32;
         let b1 = 0.9f32;
         let b2 = 0.999f32;
-        let bc1 = 1.0 - b1.powi(t.min(2000));
-        let bc2 = 1.0 - b2.powi(t.min(2000));
+        let bc1 = (1.0 - b1.powi(t)).max(1e-6);
+        let bc2 = (1.0 - b2.powi(t)).max(1e-6);
         // Linear warmup over first 15 steps for rock-solid Transformer convergence
         let warmup = ((self.step_num as f32) / 15.0).min(1.0);
         let lr = self.lr * warmup;
@@ -1388,7 +1391,7 @@ impl GptModel {
         seq.push(TOK_BOT);
 
         let mut generated = Vec::new();
-        let steps = max_tokens.clamp(1, self.cfg.ctx_len.saturating_sub(seq.len()).max(1));
+        let steps = max_tokens.clamp(1, 512);
 
         for _ in 0..steps {
             let start = seq.len().saturating_sub(self.cfg.ctx_len);
@@ -1403,13 +1406,15 @@ impl GptModel {
             logits[TOK_USR as usize] = f32::NEG_INFINITY;
             logits[TOK_BOT as usize] = f32::NEG_INFINITY;
 
-            // Mild repetition penalty on generated reply tokens
-            for &prev in &generated {
-                let l = &mut logits[prev as usize];
-                if *l > 0.0 {
-                    *l /= 1.15;
-                } else {
-                    *l *= 1.15;
+            // Mild repetition penalty on UNIQUE generated reply tokens (no 1.15^k explosion!)
+            let unique_gen: std::collections::HashSet<u32> = generated.iter().copied().collect();
+            for prev in unique_gen {
+                if let Some(l) = logits.get_mut(prev as usize) {
+                    if *l > 0.0 {
+                        *l /= 1.15;
+                    } else {
+                        *l *= 1.15;
+                    }
                 }
             }
 
@@ -1417,6 +1422,7 @@ impl GptModel {
                 logits
                     .iter()
                     .enumerate()
+                    .filter(|(_, v)| v.is_finite())
                     .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
                     .map(|(i, _)| i as u32)
                     .unwrap_or(TOK_EOS)
@@ -1429,39 +1435,43 @@ impl GptModel {
                     .filter(|(_, &v)| v.is_finite())
                     .map(|(i, &v)| (i as u32, v * inv_t))
                     .collect();
-                pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-                pairs.truncate(12);
-                let max_l = pairs.first().map(|p| p.1).unwrap_or(0.0);
-                let mut probs: Vec<(u32, f32)> = pairs
-                    .iter()
-                    .map(|&(id, l)| (id, (l - max_l).exp()))
-                    .collect();
-                let sum_p: f32 = probs.iter().map(|p| p.1).sum::<f32>().max(1e-12);
-                for p in &mut probs {
-                    p.1 /= sum_p;
-                }
-                // Nucleus top-p cutoff
-                let mut cum = 0.0f32;
-                let mut keep = 1usize;
-                for (idx, p) in probs.iter().enumerate() {
-                    cum += p.1;
-                    keep = idx + 1;
-                    if cum >= 0.90 {
-                        break;
+                if pairs.is_empty() {
+                    TOK_EOS
+                } else {
+                    pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                    pairs.truncate(12);
+                    let max_l = pairs.first().map(|p| p.1).unwrap_or(0.0);
+                    let mut probs: Vec<(u32, f32)> = pairs
+                        .iter()
+                        .map(|&(id, l)| (id, (l - max_l).exp()))
+                        .collect();
+                    let sum_p: f32 = probs.iter().map(|p| p.1).sum::<f32>().max(1e-12);
+                    for p in &mut probs {
+                        p.1 /= sum_p;
                     }
-                }
-                probs.truncate(keep);
-                let norm: f32 = probs.iter().map(|p| p.1).sum::<f32>().max(1e-12);
-                let mut r = self.rng.next_f32() * norm;
-                let mut chosen = probs[0].0;
-                for &(id, p) in &probs {
-                    r -= p;
-                    if r <= 0.0 {
-                        chosen = id;
-                        break;
+                    // Nucleus top-p cutoff
+                    let mut cum = 0.0f32;
+                    let mut keep = 1usize;
+                    for (idx, p) in probs.iter().enumerate() {
+                        cum += p.1;
+                        keep = idx + 1;
+                        if cum >= 0.90 {
+                            break;
+                        }
                     }
+                    probs.truncate(keep);
+                    let norm: f32 = probs.iter().map(|p| p.1).sum::<f32>().max(1e-12);
+                    let mut r = self.rng.next_f32() * norm;
+                    let mut chosen = probs[0].0;
+                    for &(id, p) in &probs {
+                        r -= p;
+                        if r <= 0.0 {
+                            chosen = id;
+                            break;
+                        }
+                    }
+                    chosen
                 }
-                chosen
             };
 
             if next_tok == TOK_EOS {
@@ -1529,36 +1539,53 @@ impl GptModel {
 
     fn load_binary(path: &str) -> Option<Self> {
         let data = fs::read(path).ok()?;
+        Self::load_binary_bytes(&data)
+    }
+
+    fn load_binary_bytes(data: &[u8]) -> Option<Self> {
+        const MAX_VOCAB: usize = 65_536;
+        const MAX_D_MODEL: usize = 4_096;
+        const MAX_LAYERS: usize = 64;
+        const MAX_D_FF: usize = 16_384;
+        const MAX_CTX_LEN: usize = 4_096;
+        const MAX_TOKEN_BYTES: usize = 1_024;
+
         if data.len() < 48 || &data[0..8] != b"AEROGPT1" {
             return None;
         }
         let mut pos = 8usize;
         let read_u32 = |pos: &mut usize| -> Option<u32> {
-            if *pos + 4 > data.len() { return None; }
-            let v = u32::from_le_bytes(data[*pos..*pos + 4].try_into().ok()?);
-            *pos += 4;
+            let end = pos.checked_add(4)?;
+            if end > data.len() { return None; }
+            let v = u32::from_le_bytes(data[*pos..end].try_into().ok()?);
+            *pos = end;
             Some(v)
         };
         let read_u64 = |pos: &mut usize| -> Option<u64> {
-            if *pos + 8 > data.len() { return None; }
-            let v = u64::from_le_bytes(data[*pos..*pos + 8].try_into().ok()?);
-            *pos += 8;
+            let end = pos.checked_add(8)?;
+            if end > data.len() { return None; }
+            let v = u64::from_le_bytes(data[*pos..end].try_into().ok()?);
+            *pos = end;
             Some(v)
         };
         let read_f32 = |pos: &mut usize| -> Option<f32> {
-            if *pos + 4 > data.len() { return None; }
-            let v = f32::from_le_bytes(data[*pos..*pos + 4].try_into().ok()?);
-            *pos += 4;
+            let end = pos.checked_add(4)?;
+            if end > data.len() { return None; }
+            let v = f32::from_le_bytes(data[*pos..end].try_into().ok()?);
+            *pos = end;
             Some(v)
         };
         let read_f64 = |pos: &mut usize| -> Option<f64> {
-            if *pos + 8 > data.len() { return None; }
-            let v = f64::from_le_bytes(data[*pos..*pos + 8].try_into().ok()?);
-            *pos += 8;
+            let end = pos.checked_add(8)?;
+            if end > data.len() { return None; }
+            let v = f64::from_le_bytes(data[*pos..end].try_into().ok()?);
+            *pos = end;
             Some(v)
         };
         let read_vec = |pos: &mut usize, n: usize| -> Option<Vec<f32>> {
-            if *pos + n * 4 > data.len() { return None; }
+            let byte_len = n.checked_mul(4)?;
+            let end = pos.checked_add(byte_len)?;
+            if end > data.len() { return None; }
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
                 let v = f32::from_le_bytes(data[*pos..*pos + 4].try_into().ok()?);
@@ -1578,14 +1605,41 @@ impl GptModel {
         let lr = read_f32(&mut pos)?;
         let last_loss = read_f64(&mut pos)?;
 
+        if vocab_size < BASE_VOCAB
+            || vocab_size > MAX_VOCAB
+            || d_model == 0
+            || d_model > MAX_D_MODEL
+            || n_heads == 0
+            || d_model % n_heads != 0
+            || n_layers == 0
+            || n_layers > MAX_LAYERS
+            || d_ff == 0
+            || d_ff > MAX_D_FF
+            || ctx_len == 0
+            || ctx_len > MAX_CTX_LEN
+            || !lr.is_finite()
+        {
+            return None;
+        }
+
         let n_merges = read_u32(&mut pos)? as usize;
+        if n_merges > MAX_VOCAB {
+            return None;
+        }
         let mut tok = BpeTokenizer::new_byte_level();
         for idx in 0..n_merges {
             let a = read_u32(&mut pos)?;
             let b = read_u32(&mut pos)?;
             let new_id = (BASE_VOCAB + idx) as u32;
-            let mut merged = tok.vocab_bytes.get(a as usize)?.clone();
-            merged.extend_from_slice(tok.vocab_bytes.get(b as usize)?);
+            let ba = tok.vocab_bytes.get(a as usize)?;
+            let bb = tok.vocab_bytes.get(b as usize)?;
+            // Prevent exponential BPE memory bomb
+            if ba.len().checked_add(bb.len())? > MAX_TOKEN_BYTES {
+                return None;
+            }
+            let mut merged = Vec::with_capacity(ba.len() + bb.len());
+            merged.extend_from_slice(ba);
+            merged.extend_from_slice(bb);
             tok.vocab_bytes.push(merged);
             tok.merges.push((a, b));
             tok.merge_map.insert((a, b), (idx, new_id));
@@ -1594,22 +1648,24 @@ impl GptModel {
             return None;
         }
 
-        let w_te = read_vec(&mut pos, vocab_size * d_model)?;
+        let w_te = read_vec(&mut pos, vocab_size.checked_mul(d_model)?)?;
         let b_lm = read_vec(&mut pos, vocab_size)?;
-        let w_pe = read_vec(&mut pos, ctx_len * d_model)?;
+        let w_pe = read_vec(&mut pos, ctx_len.checked_mul(d_model)?)?;
         let ln_f_g = read_vec(&mut pos, d_model)?;
+        let d_sq = d_model.checked_mul(d_model)?;
+        let d_ff_d = d_ff.checked_mul(d_model)?;
         let mut layers = Vec::with_capacity(n_layers);
         for _ in 0..n_layers {
             layers.push(LayerParams {
                 ln1_g: read_vec(&mut pos, d_model)?,
-                w_q: read_vec(&mut pos, d_model * d_model)?,
-                w_k: read_vec(&mut pos, d_model * d_model)?,
-                w_v: read_vec(&mut pos, d_model * d_model)?,
-                w_o: read_vec(&mut pos, d_model * d_model)?,
+                w_q: read_vec(&mut pos, d_sq)?,
+                w_k: read_vec(&mut pos, d_sq)?,
+                w_v: read_vec(&mut pos, d_sq)?,
+                w_o: read_vec(&mut pos, d_sq)?,
                 ln2_g: read_vec(&mut pos, d_model)?,
-                w_1: read_vec(&mut pos, d_ff * d_model)?,
+                w_1: read_vec(&mut pos, d_ff_d)?,
                 b_1: read_vec(&mut pos, d_ff)?,
-                w_2: read_vec(&mut pos, d_model * d_ff)?,
+                w_2: read_vec(&mut pos, d_ff_d)?,
                 b_2: read_vec(&mut pos, d_model)?,
             });
         }

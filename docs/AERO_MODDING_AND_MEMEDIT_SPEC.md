@@ -8,7 +8,7 @@ AERO, oyun motorları, simülasyonlar ve modlanabilir masaüstü uygulamaları i
 
 | İlke | Nasıl Sağlanır? |
 |---|---|
-| **Harici Süreç İzolasyonu** | Dış OS süreçlerine (`OpenProcess`, `ReadProcessMemory`, `WriteProcessMemory`, DLL enjeksiyonu) **kesinlikle erişmez**. Yalnızca uygulamanın kendi açtığı state'ler, kendi ayırdığı sandbox buffer'lar ve yerel kayıt (`.sav`/`.dat`) dosyaları üzerinde çalışır. |
+| **Harici Süreç İzolasyonu** | Dış OS süreçlerinin belleğine (`ReadProcessMemory`, `WriteProcessMemory`, DLL enjeksiyonu) **kesinlikle erişmez**. (`process.exe_path` yalnızca salt-okunur `PROCESS_QUERY_LIMITED_INFORMATION` ile dosya yolu sorgular.) `modding` ve `memedit` yalnızca uygulamanın kendi açtığı state'ler, kendi ayırdığı sandbox buffer'lar ve yerel kayıt (`.sav`/`.dat`) dosyaları üzerinde çalışır. |
 | **Opt-In State Kaydı & Clamping** | Host uygulama, modlara açmak istediği alanları `modding.expose_*` ile açıkça tanımlar; `min..max` aralığı ve `writable` (RW/RO) kilidi runtime tarafından zorlanır. |
 | **Yetki (Capability) Sandbox'ı** | Her mod kayıt sırasında yalnızca onaylanan yetkileri alır: `state:read`, `state:write`, `event:hook`, `event:emit`, `mem:read`, `mem:write`, `patch:apply`. Yetkisiz her işlem engellenir ve denetim kaydına (`audit_log`) işlenir. |
 | **Derleme Zamanı Hook ABI Kontrolü** | `modding.on`, `modding.on_notify` ve `modding.on_filter` fonksiyonlarına yanlış imzalı callback verilmesi derleme aşamasında `E301`/`E302` hatasıyla reddedilir. |
@@ -87,4 +87,4 @@ AERO, oyun motorları, simülasyonlar ve modlanabilir masaüstü uygulamaları i
 
 ## 4. Örnek Kod
 
-Tam çalışan native örneğe bak: [safe_modding_demo.ar](file:///C:/Users/Monster/.gemini/antigravity/scratch/AERO/examples/safe_modding_demo.ar) ve [balance_boost.amod](file:///C:/Users/Monster/.gemini/antigravity/scratch/AERO/examples/balance_boost.amod).
+Tam çalışan native örneğe bak: [safe_modding_demo.ar](../examples/safe_modding_demo.ar) ve [balance_boost.amod](../examples/balance_boost.amod).

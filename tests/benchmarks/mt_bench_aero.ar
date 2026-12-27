@@ -31,5 +31,5 @@ function main() {
     thread.join(h3)
     set total = thread.atomic_load(sink)
     set t1 = time.perf_ns()
-    print($"AERO 4-thread parallel(200M ops) ms: {((t1 - t0) as float64) / 1000000.0} (sink={total})")
+    print(!"AERO 4-thread parallel(200M ops) ms: {((t1 - t0) as float64) / 1000000.0} (sink={total})")
 }

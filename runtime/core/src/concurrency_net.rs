@@ -1,12 +1,16 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::{alloc_cstr, cstr_to_str};
+
+const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
@@ -68,12 +72,17 @@ pub extern "C" fn aero_atomic_new(initial: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn aero_atomic_add(id: i64, delta: i64) -> i64 {
-    let atom = atomics().lock().unwrap().get(&id).cloned();
+    let atom = atomics().lock().unwrap_or_else(|e| e.into_inner()).get(&id).cloned();
     if let Some(a) = atom {
-        a.fetch_add(delta, Ordering::SeqCst) + delta
+        a.fetch_add(delta, Ordering::SeqCst).wrapping_add(delta)
     } else {
         0
     }
+}
+
+#[no_mangle]
+pub extern "C" fn aero_atomic_free(id: i64) {
+    atomics().lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
 #[no_mangle]
@@ -165,10 +174,10 @@ pub unsafe extern "C" fn aero_net_tcp_send(sock_id: i64, data: *const c_char) ->
     let Some(mut stream) = cloned else {
         return -1;
     };
-    match stream.write(bytes) {
-        Ok(n) => {
+    match stream.write_all(bytes) {
+        Ok(()) => {
             let _ = stream.flush();
-            n as i64
+            bytes.len() as i64
         }
         Err(_) => -1,
     }
@@ -204,11 +213,21 @@ pub extern "C" fn aero_net_tcp_close(handle_id: i64) {
 }
 
 fn parse_http_url(url: &str) -> Option<(String, String, String)> {
+    // Prevent HTTP header / CRLF injection and reject unsupported https:// cleanly
+    if url.is_empty() || url.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    if url.starts_with("https://") {
+        return None;
+    }
     let rest = url.strip_prefix("http://").unwrap_or(url);
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if host_port.is_empty() || host_port.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
     let addr = if host_port.contains(':') {
         host_port.to_string()
     } else {
@@ -221,11 +240,17 @@ fn http_request(method: &str, url: &str, body: &str) -> String {
     let Some((addr, host, path)) = parse_http_url(url) else {
         return String::new();
     };
-    let Ok(mut stream) = TcpStream::connect(&addr) else {
+    let Ok(mut addrs) = addr.to_socket_addrs() else {
         return String::new();
     };
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+    let Some(sock_addr) = addrs.next() else {
+        return String::new();
+    };
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, HTTP_CONNECT_TIMEOUT) else {
+        return String::new();
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let req = if method == "POST" {
         format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -245,7 +270,7 @@ fn http_request(method: &str, url: &str, body: &str) -> String {
     }
     let _ = stream.flush();
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
+    let _ = stream.take(MAX_HTTP_RESPONSE_BYTES).read_to_end(&mut raw);
     let text = String::from_utf8_lossy(&raw);
     if let Some((_, b)) = text.split_once("\r\n\r\n") {
         b.to_string()

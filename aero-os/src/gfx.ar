@@ -52,11 +52,17 @@ export fn gfx_init() -> bool {
     poke32(STATE_GFX_PITCH, pitch)
     poke8(STATE_CUR_WP, peek8(BOOT_WP_IDX))
 
-    // Adaptive HD vs 8MB Eco buffer addresses
+    // Adaptive HD vs 8MB Eco buffer addresses (prevent BACKBUF/WPCACHE/HEAP overlap!)
+    set fb_bytes: uint64 = (w as uint64) * (h as uint64) * 4
     if peek64(BOOT_RAM_BYTES) >= 0x2000000 {
-        poke64(STATE_BACKBUF, 0x00400000) // 4 MiB..8 MiB
-        poke64(STATE_WPCACHE, 0x00800000) // 8 MiB..12 MiB
+        set bb_addr: uint64 = 0x00400000
+        set wp_addr: uint64 = bb_addr + (fb_bytes > 0x00400000 ? fb_bytes : 0x00400000)
+        poke64(STATE_BACKBUF, bb_addr)
+        poke64(STATE_WPCACHE, wp_addr)
     } else {
+        // Eco mode (< 32 MiB): clamp virtual canvas to 800x600 max so buffers fit without clobbering heap
+        if w > 800 { w = 800; poke32(STATE_GFX_W, w) }
+        if h > 600 { h = 600; poke32(STATE_GFX_H, h) }
         poke64(STATE_BACKBUF, 0x00200000)
         poke64(STATE_WPCACHE, 0x003E0000)
     }

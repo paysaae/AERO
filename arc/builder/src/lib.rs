@@ -77,7 +77,7 @@ pub fn build_single_source(
     let file_type = match mode {
         ArcMode::Library => ArcFileType::Dll,
         ArcMode::Driver => ArcFileType::Sys,
-        ArcMode::Kernel => ArcFileType::Iso,
+        ArcMode::Kernel | ArcMode::KernelGui => ArcFileType::Iso,
         ArcMode::Object => ArcFileType::Obj,
         _ => ArcFileType::Exe,
     };
@@ -137,21 +137,58 @@ pub fn build_config_with_force(cfg: &ValidatedArcConfig, force_rebuild: bool) ->
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("module");
-    let ll_path = work_dir.join(format!("{}.ll", stem));
+    let ft_tag = match cfg.file_type {
+        ArcFileType::Exe => "exe",
+        ArcFileType::Dll => "dll",
+        ArcFileType::Sys => "sys",
+        ArcFileType::Obj => "obj",
+        ArcFileType::Iso => "iso",
+    };
+    let ll_path = work_dir.join(format!("{}_{}.ll", stem, ft_tag));
     let obj_path = if cfg.file_type == ArcFileType::Obj {
         cfg.output.clone()
     } else if cfg.file_type == ArcFileType::Iso {
-        work_dir.join(format!("{}.o", stem))
+        work_dir.join(format!("{}_{}.o", stem, ft_tag))
     } else {
-        work_dir.join(format!("{}.obj", stem))
+        work_dir.join(format!("{}_{}.obj", stem, ft_tag))
     };
-    let cache_path = work_dir.join(format!("{}.cache", stem));
+    let cache_path = work_dir.join(format!("{}_{}.cache", stem, ft_tag));
 
-    // Incremental build fingerprint across all connected module sources + build settings
+    // Incremental build fingerprint across all connected module sources + build settings + assets
     let mut hash: u64 = 0xCBF29CE484222325;
-    hash = fnv1a_hash(format!("{:?}{:?}{:?}{}{}{}", cfg.file_type, cfg.mode, cfg.optimization, cfg.debug_info, cfg.enable_lto, cfg.volume_label).as_bytes(), hash);
+    hash = fnv1a_hash(
+        format!(
+            "v0.5.0|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}",
+            cfg.file_type,
+            cfg.mode,
+            cfg.optimization,
+            cfg.target,
+            cfg.debug_info,
+            cfg.enable_lto,
+            cfg.volume_label,
+            cfg.link_libs
+        )
+        .as_bytes(),
+        hash,
+    );
+    if let Some(ref ico) = cfg.icon {
+        hash = fnv1a_hash(ico.to_string_lossy().as_bytes(), hash);
+        if let Ok(ib) = fs::read(ico) {
+            hash = fnv1a_hash(&ib, hash);
+        }
+    }
+    if cfg.mode == ArcMode::KernelGui {
+        let wp_cand = cfg.base_dir.join("assets").join("wallpapers.bin");
+        if let Ok(meta) = fs::metadata(&wp_cand) {
+            hash = fnv1a_hash(&meta.len().to_le_bytes(), hash);
+        }
+    }
     for m in &project.modules {
+        let pstr = m.path.to_string_lossy();
+        hash = fnv1a_hash(pstr.as_bytes(), hash);
+        hash = fnv1a_hash(&[0xFF], hash);
         if let Ok(bytes) = fs::read(&m.path) {
+            hash = fnv1a_hash(&(bytes.len() as u64).to_le_bytes(), hash);
             hash = fnv1a_hash(&bytes, hash);
         }
     }
@@ -214,7 +251,10 @@ pub fn build_config_with_force(cfg: &ValidatedArcConfig, force_rebuild: bool) ->
         output_kind: out_kind,
         opt: cg_opt,
         emit_debug_info: cfg.debug_info,
-        enable_lto: cfg.enable_lto && cfg.optimization == ArcOptimization::Release && cfg.file_type != ArcFileType::Iso,
+        enable_lto: cfg.enable_lto
+            && cfg.optimization == ArcOptimization::Release
+            && cfg.file_type != ArcFileType::Iso
+            && cfg.file_type != ArcFileType::Obj,
     };
 
     let llvm_ir = LlvmEmitter::emit(&ir_module, &cg_opts);

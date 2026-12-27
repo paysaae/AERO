@@ -29,9 +29,16 @@ pub struct ArcParser {
 }
 
 impl ArcParser {
-    pub fn new(file: impl Into<String>, tokens: Vec<ArcToken>) -> Self {
+    pub fn new(file: impl Into<String>, mut tokens: Vec<ArcToken>) -> Self {
+        let file = file.into();
+        if tokens.last().map(|t| &t.kind) != Some(&ArcTokenKind::Eof) {
+            tokens.push(ArcToken {
+                kind: ArcTokenKind::Eof,
+                span: Span::synthetic(file.clone()),
+            });
+        }
         Self {
-            file: file.into(),
+            file,
             tokens,
             pos: 0,
         }

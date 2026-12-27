@@ -591,28 +591,32 @@ export fn net_http_get(url_ptr: uint64, url_len: uint64, out_buf: uint64, max_le
     set idle: int32 = 0
     while idle < 1800000 && raw_len < 12000 {
         set flen: uint64 = e1k_poll_rx(rx)
-        if flen >= 54 && rd_be16(rx + 12) == 0x0800 && peek8(rx + 23) == 6 && rd_be16(rx + 36) == sport {
+        if flen >= 54 && rd_be16(rx + 12) == 0x0800 && peek8(rx + 23) == 6 && rd_be32(rx + 26) == ip && rd_be16(rx + 34) == 80 && rd_be16(rx + 36) == sport {
+            set ip_ihl: uint64 = ((peek8(rx + 14) & 15) as uint64) * 4
             set ip_tot: uint64 = rd_be16(rx + 16) as uint64
-            set tcp_doff: uint64 = (((peek8(rx + 46) >> 4) & 15) as uint64) * 4
-            set hdr_tot: uint64 = 20 + tcp_doff
-            set fl2: byte = peek8(rx + 47)
-            if ip_tot > hdr_tot {
-                set dlen: uint64 = ip_tot - hdr_tot
-                set rseq: uint32 = rd_be32(rx + 38)
-                if rseq == ack {
-                    set space: uint64 = 12000 - raw_len
-                    set take: uint64 = dlen > space ? space : dlen
-                    memory.kmemcpy(NET_HTTP_TMP + raw_len, rx + 14 + hdr_tot, take)
-                    raw_len = raw_len + take
-                    ack = ack + (dlen as uint32)
-                    net_send_tcp(ip, sport, 80, seq, ack, 0x10, 0, 0)
-                    idle = 0
+            if ip_ihl >= 20 && 14 + ip_tot <= flen && ip_tot >= ip_ihl + 20 {
+                set tcp_off: uint64 = 14 + ip_ihl
+                set tcp_doff: uint64 = (((peek8(rx + tcp_off + 12) >> 4) & 15) as uint64) * 4
+                set hdr_tot: uint64 = ip_ihl + tcp_doff
+                set fl2: byte = peek8(rx + tcp_off + 13)
+                if tcp_doff >= 20 && ip_tot > hdr_tot {
+                    set dlen: uint64 = ip_tot - hdr_tot
+                    set rseq: uint32 = rd_be32(rx + tcp_off + 4)
+                    if rseq == ack {
+                        set space: uint64 = 12000 - raw_len
+                        set take: uint64 = dlen > space ? space : dlen
+                        memory.kmemcpy(NET_HTTP_TMP + raw_len, rx + 14 + hdr_tot, take)
+                        raw_len = raw_len + take
+                        ack = ack + (dlen as uint32)
+                        net_send_tcp(ip, sport, 80, seq, ack, 0x10, 0, 0)
+                        idle = 0
+                    }
                 }
-            }
-            if (fl2 & 1) != 0 { // FIN
-                ack = ack + 1
-                net_send_tcp(ip, sport, 80, seq, ack, 0x11, 0, 0) // FIN + ACK
-                break
+                if (fl2 & 1) != 0 && rd_be32(rx + tcp_off + 4) == ack { // FIN in-order
+                    ack = ack + 1
+                    net_send_tcp(ip, sport, 80, seq, ack, 0x11, 0, 0) // FIN + ACK
+                    break
+                }
             }
         }
         cpu.pause()
@@ -630,8 +634,9 @@ export fn net_http_get(url_ptr: uint64, url_len: uint64, out_buf: uint64, max_le
         k = k + 1
     }
     set blen: uint64 = raw_len >= body_off ? (raw_len - body_off) : 0
-    if blen > max_len { blen = max_len }
+    set cap: uint64 = max_len > 0 ? (max_len - 1) : 0
+    if blen > cap { blen = cap }
     if blen > 0 { memory.kmemcpy(out_buf, NET_HTTP_TMP + body_off, blen) }
-    poke8(out_buf + blen, 0)
+    if max_len > 0 { poke8(out_buf + blen, 0) }
     return blen as int64
 }

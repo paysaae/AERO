@@ -89,7 +89,7 @@ function main() {
         graphics.clear(win, "#070B14")
         graphics.draw_rect(win, 16, 62, 536, 444, "#1E293B")
         graphics.draw_text(win, 20, 18, "AERO LIVE AI BRAIN STUDIO", "#38BDF8")
-        graphics.draw_text(win, 450, 18, $"EPOCH {epoch}", "#FACC15")
+        graphics.draw_text(win, 450, 18, !"EPOCH {epoch}", "#FACC15")
 
         // Layer labels
         graphics.draw_text(win, 42, 74, "IN", "#94A3B8")
@@ -107,8 +107,8 @@ function main() {
         // Restore live input activation before next frame
         set live_out = ai.mlp_predict2(net, in_x, in_y)
         set pct = (live_out * 100.0) as int32
-        graphics.draw_text(win, MAP_X, 396, $"OUT {pct} PCT", "#22D3EE")
-        graphics.draw_text(win, MAP_X, 424, $"LAYERS {ai.mlp_layer_count(net)}", "#94A3B8")
+        graphics.draw_text(win, MAP_X, 396, !"OUT {pct} PCT", "#22D3EE")
+        graphics.draw_text(win, MAP_X, 424, !"LAYERS {ai.mlp_layer_count(net)}", "#94A3B8")
         graphics.draw_text(win, MAP_X, 452, "CYAN +W / RED -W", "#94A3B8")
         graphics.draw_text(win, MAP_X, 480, "HOVER MAP TO FIRE", "#FACC15")
 
@@ -126,5 +126,5 @@ function main() {
     graphics.close(win)
     ai.mlp_free(net)
     ai.dataset_free(ds)
-    print($"Live AI Brain Studio finished after {frame} frames (epoch={epoch}, loss={loss}).")
+    print(!"Live AI Brain Studio finished after {frame} frames (epoch={epoch}, loss={loss}).")
 }

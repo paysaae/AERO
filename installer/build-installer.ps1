@@ -46,7 +46,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "makensis failed with exit code $LASTEXITCODE"
 }
 
-$setupExe = Join-Path $distDir "AERO-0.4.0-Setup-x64.exe"
+$setupExe = Join-Path $distDir "AERO-0.5.0-Setup-x64.exe"
 if (-not (Test-Path $setupExe)) {
     throw "Expected output not found: $setupExe"
 }

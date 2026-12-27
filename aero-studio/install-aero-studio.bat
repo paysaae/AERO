@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 
 chcp 65001 >nul 2>&1
-title AERO Studio - VS Code Extension Installer (v0.4.0)
+title AERO Studio - VS Code Extension Installer (v0.5.1)
 
 set "SILENT=0"
 if /I "%~1"=="--silent" set "SILENT=1"
@@ -10,7 +10,7 @@ if /I "%~1"=="/S" set "SILENT=1"
 
 set "EXT_DIR=%~dp0"
 set "EXT_ID=aero-lang.aero-studio"
-set "EXT_VERSION=0.4.0"
+set "EXT_VERSION=0.5.1"
 set "VSIX_FILE=%EXT_DIR%aero-studio-%EXT_VERSION%.vsix"
 set "TARGET_DIR=%USERPROFILE%\.vscode\extensions\%EXT_ID%-%EXT_VERSION%"
 
@@ -92,6 +92,7 @@ if exist "%EXT_DIR%README.md" copy /y "%EXT_DIR%README.md" "%TARGET_DIR%\README.
 copy /y "%EXT_DIR%language-configuration.json" "%TARGET_DIR%\language-configuration.json" >nul || goto :COPY_ERR
 copy /y "%EXT_DIR%arc-language-configuration.json" "%TARGET_DIR%\arc-language-configuration.json" >nul || goto :COPY_ERR
 copy /y "%EXT_DIR%src\extension.js" "%TARGET_DIR%\src\extension.js" >nul || goto :COPY_ERR
+copy /y "%EXT_DIR%src\aero_predictor.js" "%TARGET_DIR%\src\aero_predictor.js" >nul || goto :COPY_ERR
 copy /y "%EXT_DIR%syntaxes\aero.tmLanguage.json" "%TARGET_DIR%\syntaxes\aero.tmLanguage.json" >nul || goto :COPY_ERR
 copy /y "%EXT_DIR%syntaxes\arc.tmLanguage.json" "%TARGET_DIR%\syntaxes\arc.tmLanguage.json" >nul || goto :COPY_ERR
 copy /y "%EXT_DIR%snippets\aero.json" "%TARGET_DIR%\snippets\aero.json" >nul || goto :COPY_ERR

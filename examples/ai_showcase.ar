@@ -27,15 +27,15 @@ function main() {
     debug.assert(loss < 0.01, "XOR network failed to converge")
     debug.assert(p00 < 0.1 and p11 < 0.1, "XOR 0 cases failed")
     debug.assert(p01 > 0.9 and p10 > 0.9, "XOR 1 cases failed")
-    print($"[1/5 NeuralNet XOR] 1500 epochs in {train_ms} ms | loss={loss}")
-    print($"    0^0={p00}, 0^1={p01}, 1^0={p10}, 1^1={p11}")
+    print(!"[1/5 NeuralNet XOR] 1500 epochs in {train_ms} ms | loss={loss}")
+    print(!"    0^0={p00}, 0^1={p01}, 1^0={p10}, 1^1={p11}")
 
     // Save & reload trained neural model from disk!
     debug.assert(ai.mlp_save(xor_net, "build/xor_brain.aeromodel"), "mlp_save failed")
     set loaded_net = ai.mlp_load("build/xor_brain.aeromodel")
     set loaded_p10 = ai.mlp_predict2(loaded_net, 1.0, 0.0)
     debug.assert(loaded_p10 > 0.9, "reloaded neural model failed")
-    print($"    Saved & reloaded .aeromodel => 1^0={loaded_p10}")
+    print(!"    Saved & reloaded .aeromodel => 1^0={loaded_p10}")
     ai.mlp_free(xor_net)
     ai.mlp_free(loaded_net)
     ai.dataset_free(xor_ds)
@@ -60,7 +60,7 @@ function main() {
     set probs = ai.mlp_predict(clf, [0.05, 0.05, 0.95])
     debug.assert(cls0 == 0 and cls1 == 1 and cls2 == 2, "3-class classification failed")
     debug.assert(probs.len() == 3 and probs[2] > 0.85, "output vector check failed")
-    print($"[2/5 Deep Classifier] 3-class loss={closs}, classes=({cls0},{cls1},{cls2}), p[2]={probs[2]}")
+    print(!"[2/5 Deep Classifier] 3-class loss={closs}, classes=({cls0},{cls1},{cls2}), p[2]={probs[2]}")
     ai.mlp_free(clf)
     ai.dataset_free(cds)
 
@@ -85,7 +85,7 @@ function main() {
     set mt0 = time.perf_ns()
     set m3 = ai.tensor_matmul(m1, m2)
     set mm_ms = (time.perf_ns() - mt0) as float64 / 1000000.0
-    print($"[3/5 Tensor Engine] 2x2 matmul=(19,50), cos_sim={sim}, 128x128 matmul={mm_ms} ms")
+    print(!"[3/5 Tensor Engine] 2x2 matmul=(19,50), cos_sim={sim}, 128x128 matmul={mm_ms} ms")
     ai.tensor_free(ta)
     ai.tensor_free(tb)
     ai.tensor_free(tc)
@@ -112,9 +112,9 @@ function main() {
     set bot2 = ai.bot_load("build/aero_asistan.aerobot")
     set r3 = ai.bot_reply(bot2, "ekrana oyun cizimi")
     debug.assert(string.equals(ai.bot_intent(bot2), "grafik"), "reloaded bot failed")
-    print($"[4/5 Chatbot AI] '{i1}' ({c1}) => {r1}")
-    print($"    '{i2}' => {r2}")
-    print($"    Reloaded .aerobot ('grafik') => {r3}")
+    print(!"[4/5 Chatbot AI] '{i1}' ({c1}) => {r1}")
+    print(!"    '{i2}' => {r2}")
+    print(!"    Reloaded .aerobot ('grafik') => {r3}")
     ai.bot_free(bot)
     ai.bot_free(bot2)
 
@@ -143,7 +143,7 @@ function main() {
     set b2 = ai.qlearn_best(agent, 2)
     set b3 = ai.qlearn_best(agent, 3)
     debug.assert(b0 == 1 and b1 == 1 and b2 == 1 and b3 == 1, "Q-Learning policy failed")
-    print($"[5/5 Q-Learning RL] Learned optimal policy for states 0..3: ({b0}, {b1}, {b2}, {b3}) -> GOAL!")
+    print(!"[5/5 Q-Learning RL] Learned optimal policy for states 0..3: ({b0}, {b1}, {b2}, {b3}) -> GOAL!")
     ai.qlearn_free(agent)
 
     print("ALL 5 NATIVE AI SUBSYSTEMS PASSED!")

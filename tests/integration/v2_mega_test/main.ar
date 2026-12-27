@@ -69,7 +69,7 @@ function main() {
     set mf = max_of<float64>(bf.value, 2.25)
     debug.assert(mi == 100, "generic int64 failed")
     debug.assert(mf > 3.4, "generic float64 failed")
-    print($"[Generics] Box<int64>={bi.value}, max={mi}, Box<float64>={mf}")
+    print(!"[Generics] Box<int64>={bi.value}, max={mi}, Box<float64>={mf}")
 
     // 2. Optionals (T?) + Null-Coalescing (??) + is_null / has_value
     set opt_none: int64? = null
@@ -80,13 +80,13 @@ function main() {
     set v2 = opt_zero ?? 777
     debug.assert(v1 == 777, "null coalesce fallback failed")
     debug.assert(v2 == 0, "null coalesce value failed")
-    print($"[Optionals] none??777={v1}, zero??777={v2}")
+    print(!"[Optionals] none??777={v1}, zero??777={v2}")
 
     // 3. First-class function pointer & indirect native call
     set fn_ref = add32
     set applied = apply_op(fn_ref, 19, 23)
     debug.assert(applied == 42, "indirect function call failed")
-    print($"[FnPtr] apply_op(add32, 19, 23) = {applied}")
+    print(!"[FnPtr] apply_op(add32, 19, 23) = {applied}")
 
     // 4. For-range, For-each, Match, ARC include module
     set range_sum = 0
@@ -111,7 +111,7 @@ function main() {
         _ => { matched = 9 }
     }
     debug.assert(matched == 2, "enum match failed")
-    print($"[Control] for_range={range_sum}, for_each={arr_sum}, match={matched}, include_sq={helper.square(9)}")
+    print(!"[Control] for_range={range_sum}, for_each={arr_sum}, match={matched}, include_sq={helper.square(9)}")
 
     // 5. Collections (HashMap, HashSet, Queue, Stack, LinkedList, BinaryHeap)
     set m = collections.map_new()
@@ -155,7 +155,7 @@ function main() {
     debug.assert(string.equals(json.get_string(jstr, "engine"), "AERO"), "json get_string failed")
     debug.assert(json.get_int(jstr, "version") == 2, "json get_int failed")
     json.object_free(jobj)
-    print($"[JSON] {jstr}")
+    print(!"[JSON] {jstr}")
 
     // 7. Embedded Persistent Database
     set db_path = "build/test_store.aerodb"
@@ -195,7 +195,7 @@ function main() {
     set esc = keyboard.is_key_down(27)
     set child_pid = process.start("cmd.exe", "/c exit 0")
     debug.assert(child_pid > 0, "process.start failed")
-    print($"[Hardware/Input] Cores={cores}, RAM={ram}MB, Mouse=({mx},{my}), Esc={esc}, ChildPID={child_pid}")
+    print(!"[Hardware/Input] Cores={cores}, RAM={ram}MB, Mouse=({mx},{my}), Esc={esc}, ChildPID={child_pid}")
 
     // 10. OS Multithreading & Loopback TCP Network!
     set th = thread.spawn(worker_ping)
@@ -209,7 +209,7 @@ function main() {
         set reply = network.tcp_recv(sock, 128)
         network.tcp_close(sock)
         debug.assert(string.equals(reply, "PONG AERO"), "TCP loopback failed")
-        print($"[Thread+Network] TCP loopback reply = {reply}")
+        print(!"[Thread+Network] TCP loopback reply = {reply}")
     } else {
         print("[Thread+Network] Loopback bind skipped in restricted sandbox")
     }

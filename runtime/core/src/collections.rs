@@ -267,45 +267,126 @@ fn find_json_value_slice<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn json_skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn json_validate_string(b: &[u8], i: &mut usize) -> bool {
+    if b.get(*i) != Some(&b'"') { return false; }
+    *i += 1;
+    while *i < b.len() {
+        let c = b[*i];
+        if c == b'"' {
+            *i += 1;
+            return true;
+        }
+        if c == b'\\' {
+            *i += 1;
+            let Some(&esc) = b.get(*i) else { return false; };
+            match esc {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *i += 1,
+                b'u' => {
+                    *i += 1;
+                    if *i + 4 > b.len() || !b[*i..*i + 4].iter().all(|x| x.is_ascii_hexdigit()) {
+                        return false;
+                    }
+                    *i += 4;
+                }
+                _ => return false,
+            }
+        } else if c < 0x20 {
+            return false;
+        } else {
+            *i += 1;
+        }
+    }
+    false
+}
+
+fn json_validate_value(b: &[u8], i: &mut usize, depth: usize) -> bool {
+    if depth > 64 { return false; }
+    json_skip_ws(b, i);
+    let Some(&c) = b.get(*i) else { return false; };
+    match c {
+        b'"' => json_validate_string(b, i),
+        b'{' => {
+            *i += 1;
+            json_skip_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return true;
+            }
+            loop {
+                json_skip_ws(b, i);
+                if !json_validate_string(b, i) { return false; }
+                json_skip_ws(b, i);
+                if b.get(*i) != Some(&b':') { return false; }
+                *i += 1;
+                if !json_validate_value(b, i, depth + 1) { return false; }
+                json_skip_ws(b, i);
+                match b.get(*i) {
+                    Some(&b',') => *i += 1,
+                    Some(&b'}') => { *i += 1; return true; }
+                    _ => return false,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            json_skip_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return true;
+            }
+            loop {
+                if !json_validate_value(b, i, depth + 1) { return false; }
+                json_skip_ws(b, i);
+                match b.get(*i) {
+                    Some(&b',') => *i += 1,
+                    Some(&b']') => { *i += 1; return true; }
+                    _ => return false,
+                }
+            }
+        }
+        b't' => { if b[*i..].starts_with(b"true") { *i += 4; true } else { false } }
+        b'f' => { if b[*i..].starts_with(b"false") { *i += 5; true } else { false } }
+        b'n' => { if b[*i..].starts_with(b"null") { *i += 4; true } else { false } }
+        b'-' | b'0'..=b'9' => {
+            if b[*i] == b'-' { *i += 1; }
+            let start = *i;
+            while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
+            if *i == start { return false; }
+            if b.get(*i) == Some(&b'.') {
+                *i += 1;
+                let fs = *i;
+                while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
+                if *i == fs { return false; }
+            }
+            if matches!(b.get(*i), Some(b'e' | b'E')) {
+                *i += 1;
+                if matches!(b.get(*i), Some(b'+' | b'-')) { *i += 1; }
+                let es = *i;
+                while *i < b.len() && b[*i].is_ascii_digit() { *i += 1; }
+                if *i == es { return false; }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn aero_json_parse_valid(text: *const c_char) -> bool {
-    let t = cstr_to_str(text).trim();
-    if t.is_empty() {
+    let t = cstr_to_str(text);
+    let b = t.as_bytes();
+    let mut i = 0usize;
+    if !json_validate_value(b, &mut i, 0) {
         return false;
     }
-    let starts_ok = (t.starts_with('{') && t.ends_with('}'))
-        || (t.starts_with('[') && t.ends_with(']'));
-    if !starts_ok {
-        return false;
-    }
-    let mut depth_brace = 0i32;
-    let mut depth_brack = 0i32;
-    let mut in_str = false;
-    let mut esc = false;
-    for ch in t.chars() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => depth_brace += 1,
-            '}' => depth_brace -= 1,
-            '[' => depth_brack += 1,
-            ']' => depth_brack -= 1,
-            _ => {}
-        }
-        if depth_brace < 0 || depth_brack < 0 {
-            return false;
-        }
-    }
-    !in_str && depth_brace == 0 && depth_brack == 0
+    json_skip_ws(b, &mut i);
+    i == b.len()
 }
 
 #[no_mangle]
@@ -447,7 +528,10 @@ fn dbs() -> &'static Mutex<HashMap<i64, AeroDb>> {
 }
 
 fn escape_db_field(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
 }
 
 fn unescape_db_field(s: &str) -> String {
@@ -457,6 +541,7 @@ fn unescape_db_field(s: &str) -> String {
         if c == '\\' {
             match chars.next() {
                 Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
                 Some('n') => out.push('\n'),
                 Some('\\') => out.push('\\'),
                 Some(o) => out.push(o),
@@ -550,8 +635,23 @@ pub extern "C" fn aero_db_save(id: i64) -> bool {
         buf.push_str(&escape_db_field(v));
         buf.push('\n');
     }
-    fs::write(&db.path, buf).is_ok()
+    let tmp_path = format!("{}.tmp", db.path);
+    if fs::write(&tmp_path, &buf).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp_path, &db.path).is_err() {
+        let ok = fs::write(&db.path, &buf).is_ok();
+        let _ = fs::remove_file(&tmp_path);
+        return ok;
+    }
+    true
 }
+
+#[no_mangle] pub extern "C" fn aero_col_set_free(id: i64) { sets().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
+#[no_mangle] pub extern "C" fn aero_col_queue_free(id: i64) { queues().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
+#[no_mangle] pub extern "C" fn aero_col_stack_free(id: i64) { stacks().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
+#[no_mangle] pub extern "C" fn aero_col_list_free(id: i64) { lists().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
+#[no_mangle] pub extern "C" fn aero_col_heap_free(id: i64) { heaps().lock().unwrap_or_else(|e| e.into_inner()).remove(&id); }
 
 #[no_mangle]
 pub extern "C" fn aero_db_close(id: i64) {

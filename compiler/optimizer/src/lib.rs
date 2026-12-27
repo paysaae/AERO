@@ -94,14 +94,15 @@ fn fold_constants(func: &mut IrFunction, stats: &mut OptStats) {
                         }
                     }
                 }
-                IrInst::BinOp { dst, op, lhs, rhs, ty, .. } => {
+                IrInst::BinOp { dst, op, lhs, rhs, ty, cmp_operand_ty } => {
                     let d = *dst;
                     let op_val = *op;
                     let ty_c = ty.clone();
+                    let op_ty = cmp_operand_ty.clone();
                     if let (Some(lv), Some(rv)) = (consts.get(lhs).cloned(), consts.get(rhs).cloned()) {
                         match (lv, rv) {
                             (ConstVal::Int(a, _), ConstVal::Int(b, _)) => {
-                                if let Some(folded) = fold_int_binop(op_val, a, b, &ty_c) {
+                                if let Some(folded) = fold_int_binop(op_val, a, b, &ty_c, &op_ty) {
                                     match folded {
                                         ConstVal::Int(v, t) => {
                                             *inst = IrInst::ConstInt { dst: d, ty: t.clone(), value: v };
@@ -117,7 +118,7 @@ fn fold_constants(func: &mut IrFunction, stats: &mut OptStats) {
                                 }
                             }
                             (ConstVal::Float(a, _), ConstVal::Float(b, _)) => {
-                                if let Some(folded) = fold_float_binop(op_val, a, b, &ty_c) {
+                                if let Some(folded) = fold_float_binop(op_val, a, b, &ty_c, &op_ty) {
                                     match folded {
                                         ConstVal::Float(v, t) => {
                                             *inst = IrInst::ConstFloat { dst: d, ty: t.clone(), value: v };
@@ -156,29 +157,85 @@ fn fold_constants(func: &mut IrFunction, stats: &mut OptStats) {
     }
 }
 
-fn fold_int_binop(op: IrBinOp, a: i64, b: i64, ty: &Type) -> Option<ConstVal> {
+fn mask_int(v: i64, ty: &Type) -> i64 {
+    match ty {
+        Type::Int8 => (v as i8) as i64,
+        Type::UInt8 | Type::Byte => (v as u8) as i64,
+        Type::Int16 => (v as i16) as i64,
+        Type::UInt16 => (v as u16) as i64,
+        Type::Int32 => (v as i32) as i64,
+        Type::UInt32 | Type::Char => (v as u32) as i64,
+        _ => v,
+    }
+}
+
+fn fold_int_binop(op: IrBinOp, a_raw: i64, b_raw: i64, ty: &Type, op_ty: &Type) -> Option<ConstVal> {
+    let a = mask_int(a_raw, op_ty);
+    let b = mask_int(b_raw, op_ty);
+    let signed = op_ty.is_signed();
+    let width = op_ty.bit_width().max(1);
+    let shift_amt = (b as u32) & (width - 1);
+    let ua = a as u64;
+    let ub = b as u64;
     match op {
-        IrBinOp::Add => Some(ConstVal::Int(a.wrapping_add(b), ty.clone())),
-        IrBinOp::Sub => Some(ConstVal::Int(a.wrapping_sub(b), ty.clone())),
-        IrBinOp::Mul => Some(ConstVal::Int(a.wrapping_mul(b), ty.clone())),
-        IrBinOp::Div if b != 0 => Some(ConstVal::Int(a.wrapping_div(b), ty.clone())),
-        IrBinOp::Mod if b != 0 => Some(ConstVal::Int(a.wrapping_rem(b), ty.clone())),
-        IrBinOp::BitAnd => Some(ConstVal::Int(a & b, ty.clone())),
-        IrBinOp::BitOr => Some(ConstVal::Int(a | b, ty.clone())),
-        IrBinOp::BitXor => Some(ConstVal::Int(a ^ b, ty.clone())),
-        IrBinOp::Shl => Some(ConstVal::Int(a.wrapping_shl(b as u32), ty.clone())),
-        IrBinOp::Shr => Some(ConstVal::Int(a.wrapping_shr(b as u32), ty.clone())),
-        IrBinOp::Eq => Some(ConstVal::Bool(a == b)),
-        IrBinOp::Neq => Some(ConstVal::Bool(a != b)),
-        IrBinOp::Lt => Some(ConstVal::Bool(a < b)),
-        IrBinOp::LtEq => Some(ConstVal::Bool(a <= b)),
-        IrBinOp::Gt => Some(ConstVal::Bool(a > b)),
-        IrBinOp::GtEq => Some(ConstVal::Bool(a >= b)),
+        IrBinOp::Add => Some(ConstVal::Int(mask_int(a.wrapping_add(b), ty), ty.clone())),
+        IrBinOp::Sub => Some(ConstVal::Int(mask_int(a.wrapping_sub(b), ty), ty.clone())),
+        IrBinOp::Mul => Some(ConstVal::Int(mask_int(a.wrapping_mul(b), ty), ty.clone())),
+        IrBinOp::Div if b != 0 => {
+            if signed {
+                if a == i64::MIN && b == -1 { return None; }
+                Some(ConstVal::Int(mask_int(a.wrapping_div(b), ty), ty.clone()))
+            } else {
+                Some(ConstVal::Int(mask_int(ua.wrapping_div(ub) as i64, ty), ty.clone()))
+            }
+        }
+        IrBinOp::Mod if b != 0 => {
+            if signed {
+                if a == i64::MIN && b == -1 { return None; }
+                Some(ConstVal::Int(mask_int(a.wrapping_rem(b), ty), ty.clone()))
+            } else {
+                Some(ConstVal::Int(mask_int(ua.wrapping_rem(ub) as i64, ty), ty.clone()))
+            }
+        }
+        IrBinOp::BitAnd => Some(ConstVal::Int(mask_int(a & b, ty), ty.clone())),
+        IrBinOp::BitOr => Some(ConstVal::Int(mask_int(a | b, ty), ty.clone())),
+        IrBinOp::BitXor => Some(ConstVal::Int(mask_int(a ^ b, ty), ty.clone())),
+        IrBinOp::Shl => Some(ConstVal::Int(mask_int(a.wrapping_shl(shift_amt), ty), ty.clone())),
+        IrBinOp::Shr => {
+            if signed {
+                Some(ConstVal::Int(mask_int(a.wrapping_shr(shift_amt), ty), ty.clone()))
+            } else {
+                Some(ConstVal::Int(mask_int((ua.wrapping_shr(shift_amt)) as i64, ty), ty.clone()))
+            }
+        }
+        IrBinOp::Eq => Some(ConstVal::Bool(if signed { a == b } else { ua == ub })),
+        IrBinOp::Neq => Some(ConstVal::Bool(if signed { a != b } else { ua != ub })),
+        IrBinOp::Lt => Some(ConstVal::Bool(if signed { a < b } else { ua < ub })),
+        IrBinOp::LtEq => Some(ConstVal::Bool(if signed { a <= b } else { ua <= ub })),
+        IrBinOp::Gt => Some(ConstVal::Bool(if signed { a > b } else { ua > ub })),
+        IrBinOp::GtEq => Some(ConstVal::Bool(if signed { a >= b } else { ua >= ub })),
         _ => None,
     }
 }
 
-fn fold_float_binop(op: IrBinOp, a: f64, b: f64, ty: &Type) -> Option<ConstVal> {
+fn fold_float_binop(op: IrBinOp, a: f64, b: f64, ty: &Type, op_ty: &Type) -> Option<ConstVal> {
+    if matches!(op_ty, Type::Float32) {
+        let a32 = a as f32;
+        let b32 = b as f32;
+        return match op {
+            IrBinOp::Add => Some(ConstVal::Float((a32 + b32) as f64, ty.clone())),
+            IrBinOp::Sub => Some(ConstVal::Float((a32 - b32) as f64, ty.clone())),
+            IrBinOp::Mul => Some(ConstVal::Float((a32 * b32) as f64, ty.clone())),
+            IrBinOp::Div if b32 != 0.0 => Some(ConstVal::Float((a32 / b32) as f64, ty.clone())),
+            IrBinOp::Eq => Some(ConstVal::Bool(a32 == b32)),
+            IrBinOp::Neq => Some(ConstVal::Bool(a32 != b32)),
+            IrBinOp::Lt => Some(ConstVal::Bool(a32 < b32)),
+            IrBinOp::LtEq => Some(ConstVal::Bool(a32 <= b32)),
+            IrBinOp::Gt => Some(ConstVal::Bool(a32 > b32)),
+            IrBinOp::GtEq => Some(ConstVal::Bool(a32 >= b32)),
+            _ => None,
+        };
+    }
     match op {
         IrBinOp::Add => Some(ConstVal::Float(a + b, ty.clone())),
         IrBinOp::Sub => Some(ConstVal::Float(a - b, ty.clone())),
@@ -342,11 +399,15 @@ fn pure_def(inst: &IrInst) -> Option<VReg> {
         | IrInst::ConstString { dst, .. }
         | IrInst::ConstNull { dst }
         | IrInst::FnAddr { dst, .. }
-        | IrInst::BinOp { dst, .. }
         | IrInst::UnOp { dst, .. }
         | IrInst::Cast { dst, .. }
-        | IrInst::StructFieldPtr { dst, .. }
-        | IrInst::ArrayLen { dst, .. } => Some(*dst),
+        | IrInst::StructFieldPtr { dst, .. } => Some(*dst),
+        // Do not eliminate trapping integer division/modulo
+        IrInst::BinOp { dst, op, .. }
+            if !matches!(op, IrBinOp::Div | IrBinOp::Mod) =>
+        {
+            Some(*dst)
+        }
         _ => None,
     }
 }

@@ -59,8 +59,31 @@ pub fn discover_linker() -> Option<DiscoveredLinker> {
     None
 }
 
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn version_sort_key(p: &Path) -> Vec<u64> {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
 fn discover_rust_lld() -> Option<PathBuf> {
-    let out = Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+    let rustc = find_in_path(&["rustc.exe", "rustc"])?;
+    let out = Command::new(rustc).args(["--print", "sysroot"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -79,7 +102,7 @@ fn discover_msvc_lib_dir() -> Option<PathBuf> {
         PathBuf::from(r"C:\Program Files\Microsoft Visual Studio"),
         PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio"),
     ];
-    let mut best: Option<PathBuf> = None;
+    let mut candidates: Vec<(Vec<u64>, PathBuf)> = Vec::new();
     for root in roots {
         if let Ok(years) = fs::read_dir(&root) {
             for y in years.flatten() {
@@ -90,7 +113,7 @@ fn discover_msvc_lib_dir() -> Option<PathBuf> {
                             for v in vers.flatten() {
                                 let lib_x64 = v.path().join("lib").join("x64");
                                 if lib_x64.join("libcmt.lib").exists() {
-                                    best = Some(lib_x64);
+                                    candidates.push((version_sort_key(&v.path()), lib_x64));
                                 }
                             }
                         }
@@ -99,7 +122,8 @@ fn discover_msvc_lib_dir() -> Option<PathBuf> {
             }
         }
     }
-    best
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.pop().map(|(_, p)| p)
 }
 
 fn discover_msvc_tool(tool: &str) -> Option<PathBuf> {
@@ -107,6 +131,7 @@ fn discover_msvc_tool(tool: &str) -> Option<PathBuf> {
         PathBuf::from(r"C:\Program Files\Microsoft Visual Studio"),
         PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio"),
     ];
+    let mut candidates: Vec<(Vec<u64>, PathBuf)> = Vec::new();
     for root in roots {
         if let Ok(years) = fs::read_dir(&root) {
             for y in years.flatten() {
@@ -117,7 +142,7 @@ fn discover_msvc_tool(tool: &str) -> Option<PathBuf> {
                             for v in vers.flatten() {
                                 let p = v.path().join("bin").join("Hostx64").join("x64").join(tool);
                                 if p.exists() {
-                                    return Some(p);
+                                    candidates.push((version_sort_key(&v.path()), p));
                                 }
                             }
                         }
@@ -126,7 +151,8 @@ fn discover_msvc_tool(tool: &str) -> Option<PathBuf> {
             }
         }
     }
-    None
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.pop().map(|(_, p)| p)
 }
 
 fn discover_win_sdk_lib_dirs() -> Vec<PathBuf> {
@@ -134,7 +160,7 @@ fn discover_win_sdk_lib_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(entries) = fs::read_dir(&base) {
         let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        versions.sort();
+        versions.sort_by_key(|p| version_sort_key(p));
         if let Some(latest) = versions.pop() {
             let um = latest.join("um").join("x64");
             let ucrt = latest.join("ucrt").join("x64");
@@ -157,7 +183,7 @@ fn discover_rc_tool() -> Option<PathBuf> {
     let base = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if let Ok(entries) = fs::read_dir(&base) {
         let mut versions: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-        versions.sort();
+        versions.sort_by_key(|p| version_sort_key(p));
         if let Some(latest) = versions.pop() {
             let rc = latest.join("x64").join("rc.exe");
             if rc.exists() {
@@ -186,9 +212,19 @@ fn compile_icon_resource(ico_path: &Path, work_dir: &Path) -> Result<PathBuf, Ae
         .to_string()
         .trim_start_matches(r"\\?\")
         .replace('\\', "/");
+    if ico_clean.contains('"') || ico_clean.contains('\n') || ico_clean.contains('\r') {
+        return Err(AeroError::new(
+            "E602",
+            ErrorCategory::Linker,
+            Span::synthetic(ico_path.display().to_string()),
+            "Icon path contains illegal characters for .rc resource script.",
+            "Move the icon to a path without quotes or newlines.",
+        ));
+    }
 
-    let rc_path = work_dir.join("aero_icon.rc");
-    let res_path = work_dir.join("aero_icon.res");
+    let pid = std::process::id();
+    let rc_path = work_dir.join(format!("aero_icon_{}.rc", pid));
+    let res_path = work_dir.join(format!("aero_icon_{}.res", pid));
     fs::write(&rc_path, format!("1 ICON \"{}\"\n", ico_clean)).map_err(|e| {
         AeroError::new(
             "E602",
@@ -383,12 +419,18 @@ pub fn link_pe_binary(opts: &LinkOptions) -> Result<PeInspection, AeroError> {
     }
 
     let inspection = verify_pe_binary(&opts.output_path)?;
-    if !inspection.is_valid_pe || !inspection.is_x64 {
+    let kind_ok = match opts.kind {
+        LinkOutputKind::ConsoleExe => !inspection.is_dll && inspection.subsystem == 3,
+        LinkOutputKind::GuiExe => !inspection.is_dll && inspection.subsystem == 2,
+        LinkOutputKind::Dll => inspection.is_dll,
+        LinkOutputKind::SysDriver => inspection.is_sys_driver,
+    };
+    if !inspection.is_valid_pe || !inspection.is_x64 || !kind_ok {
         return Err(AeroError::new(
             "E609",
             ErrorCategory::Linker,
             Span::synthetic(opts.output_path.display().to_string()),
-            "Linker output failed PE x86_64 binary verification.",
+            "Linker output failed PE x86_64 binary/kind verification.",
             "Inspect linker configuration.",
         ));
     }
@@ -437,8 +479,21 @@ pub fn verify_pe_binary(path: &Path) -> Result<PeInspection, AeroError> {
 
     let coff = pe_offset + 4;
     let machine = u16::from_le_bytes([bytes[coff], bytes[coff + 1]]);
+    let size_of_opt = u16::from_le_bytes([bytes[coff + 16], bytes[coff + 17]]) as usize;
     let characteristics = u16::from_le_bytes([bytes[coff + 18], bytes[coff + 19]]);
     let opt_hdr = coff + 20;
+    if size_of_opt < 70 || opt_hdr + 70 > bytes.len() {
+        return Ok(PeInspection {
+            is_valid_pe: false,
+            is_x64: false,
+            is_dll: false,
+            is_sys_driver: false,
+            is_iso: false,
+            is_obj: false,
+            subsystem: 0,
+            file_size,
+        });
+    }
     let magic = u16::from_le_bytes([bytes[opt_hdr], bytes[opt_hdr + 1]]);
     let subsystem = u16::from_le_bytes([bytes[opt_hdr + 68], bytes[opt_hdr + 69]]);
 
@@ -467,10 +522,23 @@ pub fn verify_obj_binary(path: &Path) -> Result<PeInspection, AeroError> {
     })?;
     let file_size = bytes.len() as u64;
     let is_coff_x64 = bytes.len() >= 20 && u16::from_le_bytes([bytes[0], bytes[1]]) == 0x8664;
-    let is_elf_x64 = bytes.len() >= 20 && &bytes[0..4] == b"\x7FELF" && bytes[4] == 2;
+    let is_elf_x64 = bytes.len() >= 20
+        && &bytes[0..4] == b"\x7FELF"
+        && bytes[4] == 2
+        && u16::from_le_bytes([bytes[16], bytes[17]]) == 1  // ET_REL
+        && u16::from_le_bytes([bytes[18], bytes[19]]) == 62; // EM_X86_64
+    if !is_coff_x64 && !is_elf_x64 {
+        return Err(AeroError::new(
+            "E609",
+            ErrorCategory::Linker,
+            Span::synthetic(path.display().to_string()),
+            "Compiled object file failed x86_64 COFF/ELF verification (note: LTO bitcode is not a valid standalone .obj).",
+            "Disable lto = true when building file_type = \"obj\".",
+        ));
+    }
     Ok(PeInspection {
-        is_valid_pe: is_coff_x64 || is_elf_x64,
-        is_x64: is_coff_x64 || is_elf_x64,
+        is_valid_pe: true,
+        is_x64: true,
         is_dll: false,
         is_sys_driver: false,
         is_iso: false,

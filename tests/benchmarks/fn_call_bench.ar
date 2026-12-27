@@ -19,5 +19,5 @@ function main() {
         acc.add_step(mix_val(i))
     }
     set elapsed_ms = (time.perf_ns() - t0) as float64 / 1000000.0
-    print($"[AERO fn_call+method 100M] sum={acc.total} time={elapsed_ms} ms")
+    print(!"[AERO fn_call+method 100M] sum={acc.total} time={elapsed_ms} ms")
 }

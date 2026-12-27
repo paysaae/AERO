@@ -43,7 +43,7 @@ fn classify_score(s: Score) -> string {
 }
 
 fn main() {
-    print($"=== {APP_TAG} TAM DOGRULAMA TESTI BASLADI ===")
+    print(!"=== {APP_TAG} TAM DOGRULAMA TESTI BASLADI ===")
 
     // 1. fn + => + impl + default arg
     set h = Hero { name: "Kaan", hp: 80 }
@@ -218,7 +218,7 @@ Satir 2"""
     assert(hx == "4145524f" and crypto.hex_decode(hx) == "AERO", "Hex roundtrip")
     set uid = crypto.uuid_v4()
     assert(uid.len() == 36, "UUID v4 length 36")
-    print($"[11/12] Math & Crypto (SHA-256, Base64, Hex, UUID={uid}): OK")
+    print(!"[11/12] Math & Crypto (SHA-256, Base64, Hex, UUID={uid}): OK")
 
     // 12. Filesystem & System additions
     set tmp_f = "build/_v030_test_tmp.txt"
@@ -229,7 +229,7 @@ Satir 2"""
     assert(filesystem.delete_file(tmp_f), "delete_file")
     set out = system.exec("echo AERO_EXEC_WORKS")
     assert(out.contains("AERO_EXEC_WORKS"), "system.exec")
-    print($"[12/12] Filesystem & System ({system.platform_info()}): OK")
+    print(!"[12/12] Filesystem & System ({system.platform_info()}): OK")
 
     print("================================================================")
     print("  TUM 12/12 AERO v0.3.0 NATIVE TESTLERI %100 BASARIYLA GECTI!")

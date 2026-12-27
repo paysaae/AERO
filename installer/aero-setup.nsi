@@ -9,6 +9,7 @@ Unicode True
 !define PRODUCT_NAME "AERO Native Compiler"
 !define PRODUCT_SHORT "AERO"
 !define PRODUCT_VERSION "0.5.0"
+!define VSIX_VERSION "0.5.1"
 !define PRODUCT_PUBLISHER "AERO Language Project"
 !define PRODUCT_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_SHORT}"
 
@@ -96,8 +97,8 @@ Section "AERO Native Compiler & Runtime (Zorunlu)" SecCore
   SetOutPath "$INSTDIR"
   DetailPrint "AERO derleyici ve native runtime dosyaları kopyalanıyor..."
 
-  File "..\target_v050\release\aero.exe"
-  File "..\target_v050\release\aero_runtime.lib"
+  File "..\target\release\aero.exe"
+  File "..\target\release\aero_runtime.lib"
   File "..\README.md"
   File "..\YENILIKLER.md"
   File "..\LICENSE"
@@ -162,12 +163,13 @@ Section "AERO Studio (VS Code Eklentisi)" SecVSCode
   File "..\aero-studio\README.md"
   File "..\aero-studio\language-configuration.json"
   File "..\aero-studio\arc-language-configuration.json"
-  File "..\aero-studio\aero-studio-${PRODUCT_VERSION}.vsix"
+  File "..\aero-studio\aero-studio-${VSIX_VERSION}.vsix"
   File "..\aero-studio\install-aero-studio.bat"
   File "..\aero-studio\uninstall-aero-studio.bat"
 
   SetOutPath "$INSTDIR\aero-studio\src"
   File "..\aero-studio\src\extension.js"
+  File "..\aero-studio\src\aero_predictor.js"
 
   SetOutPath "$INSTDIR\aero-studio\syntaxes"
   File "..\aero-studio\syntaxes\aero.tmLanguage.json"

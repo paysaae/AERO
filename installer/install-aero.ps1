@@ -13,7 +13,7 @@ if (-not (Test-Path $aeroExe)) {
     throw "aero.exe not found at $aeroExe. Run 'cargo build --release --workspace' first."
 }
 
-Write-Host "Installing AERO v0.2.0 to $InstallDir ..."
+Write-Host "Installing AERO v0.5.0 to $InstallDir ..."
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Copy-Item $aeroExe (Join-Path $InstallDir "aero.exe") -Force
 if (Test-Path $aeroRt) {
@@ -30,9 +30,10 @@ if ($userPath -notlike "*$InstallDir*") {
 
 # Optional VS Code Extension setup (never blocks installation if VS Code is missing)
 if ($InstallExtension) {
-    $vscodeExtRoot = Join-Path $env:USERPROFILE ".vscode\extensions\aero-lang.aero-studio-0.2.0"
+    $vscodeExtRoot = Join-Path $env:USERPROFILE ".vscode\extensions\aero-lang.aero-studio-0.5.1"
     if (Test-Path (Join-Path $env:USERPROFILE ".vscode")) {
         $srcExt = Join-Path $repoRoot "aero-studio"
+        Get-ChildItem (Join-Path $env:USERPROFILE ".vscode\extensions") -Directory -Filter "aero-lang.aero-studio-*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
         New-Item -ItemType Directory -Force -Path $vscodeExtRoot | Out-Null
         Copy-Item "$srcExt\*" $vscodeExtRoot -Recurse -Force
         Write-Host "Installed AERO Studio extension to $vscodeExtRoot"

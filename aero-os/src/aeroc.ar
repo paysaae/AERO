@@ -319,16 +319,20 @@ fn compile_stmt(s0: uint64, e0: uint64) {
         }
         if op_c != 0 {
             set rhs_s: uint64 = op_p + 1
-            if rhs_s < e && peek8(rhs_s) == 61 { rhs_s = rhs_s + 1 }
+            set has_eq: bool = rhs_s < e && peek8(rhs_s) == 61
+            if has_eq { rhs_s = rhs_s + 1 }
             compile_expr_slice(p, op_p)
             emit8(0x50) // push rax (LHS)
             compile_expr_slice(rhs_s, e)
             emit8(0x48); emit8(0x89); emit8(0xC1) // mov rcx, rax (RHS)
             emit8(0x58)                           // pop rax (LHS)
             emit8(0x48); emit8(0x39); emit8(0xC8) // cmp rax, rcx
-            // sete/setg/setl al (0F 94/9F/9C C0)
+            // sete(94) / setg(9F) / setge(9D) / setl(9C) / setle(9E) al
             emit8(0x0F)
-            emit8(op_c == 61 ? 0x94 : (op_c == 62 ? 0x9F : 0x9C))
+            set cc: byte = 0x94
+            if op_c == 62 { cc = has_eq ? 0x9D : 0x9F }
+            else if op_c == 60 { cc = has_eq ? 0x9E : 0x9C }
+            emit8(cc)
             emit8(0xC0)
             // movzx rdi, al (48 0F B6 F8)
             emit8(0x48); emit8(0x0F); emit8(0xB6); emit8(0xF8)

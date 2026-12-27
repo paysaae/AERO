@@ -19,12 +19,12 @@ function mod_crit_hit(dmg: int) -> int {
 
 // Mod 3: Seviye atlama olay dinleyicisi (güvenli sandbox içinde çalışır!)
 function mod_on_level_up(new_level: int) {
-    print($"  [Mod Olayı] Yeni seviye algılandı: {new_level} (aktif mod: {modding.active_mod()})")
+    print(!"  [Mod Olayı] Yeni seviye algılandı: {new_level} (aktif mod: {modding.active_mod()})")
     // İzinli state güncellemesi (clamping otomatik uygulanır!)
     modding.set_int("player.hp", 999999)
     // Salt-okunur alana yazma denemesi -> sandbox otomatik engeller!
     set denied = modding.set_int("server.tick_rate", 999)
-    print($"  [Sandbox Koruması] server.tick_rate yazma sonucu: {denied}")
+    print(!"  [Sandbox Koruması] server.tick_rate yazma sonucu: {denied}")
 }
 
 function main() {
@@ -72,19 +72,19 @@ function main() {
     // ------------------------------------------------------------------------
     // Base 20 -> fire_mod (+15 = 35) -> crit_mod (*2 = 70)
     set final_dmg = modding.emit_filter("calc_damage", 20)
-    print($"[1] Filtre Zinciri Hasar: 20 -> {final_dmg} (beklenen: 70)")
+    print(!"[1] Filtre Zinciri Hasar: 20 -> {final_dmg} (beklenen: 70)")
     debug.assert(final_dmg == 70, "Filtre zinciri 70 donmeliydi!")
 
     // crit_mod kapatıldığında otomatik devreden çıkar -> 20 + 15 = 35
     modding.enable_mod("crit_mod", false)
     set no_crit_dmg = modding.emit_filter("calc_damage", 20)
-    print($"[2] crit_mod kapatılınca Hasar: {no_crit_dmg} (beklenen: 35)")
+    print(!"[2] crit_mod kapatılınca Hasar: {no_crit_dmg} (beklenen: 35)")
     debug.assert(no_crit_dmg == 35, "crit_mod kapaliyken 35 donmeliydi!")
 
     // Olay tetikleme: fire_mod 999999 yazar ama [1..500] clamp ile 500 olur!
     modding.emit("on_level_up", 5)
     set clamped_hp = modding.get_int("player.hp")
-    print($"[3] Clamp Sonrası player.hp: {clamped_hp} (max limit 500)")
+    print(!"[3] Clamp Sonrası player.hp: {clamped_hp} (max limit 500)")
     debug.assert(clamped_hp == 500, "player.hp 500 ile sinirlanmaliydi!")
     debug.assert(modding.get_int("server.tick_rate") == 60, "tick_rate degismemeliydi!")
 
@@ -95,10 +95,10 @@ function main() {
     debug.assert(modding.get_int("player.hp") == 100, "Rollback player.hp'yi 100'e dondurmeliydi!")
 
     set patch_ok = modding.load_patch_file("examples/balance_boost.amod")
-    print($"[4] .amod Yama Yüklendi: {patch_ok} | HP={modding.get_int(\"player.hp\")} | Banner={modding.get_str(\"game.banner\")}")
+    print(!"[4] .amod Yama Yüklendi: {patch_ok} | HP={modding.get_int(\"player.hp\")} | Banner={modding.get_str(\"game.banner\")}")
     debug.assert(patch_ok, ".amod yamasi yuklenmeliydi!")
     debug.assert(modding.get_int("player.hp") == 250, ".amod player.hp = 250 olmaliydi!")
-    print($"[5] Kayıtlı Mod Sayısı: {modding.mod_count()} | Engellenen İhlal: {modding.violation_count()}")
+    print(!"[5] Kayıtlı Mod Sayısı: {modding.mod_count()} | Engellenen İhlal: {modding.violation_count()}")
 
     // ------------------------------------------------------------------------
     // 5. SANDBOX BELLEK & KAYIT DOSYASI (SAVE) EDİTLEME (memedit)
@@ -116,26 +116,26 @@ function main() {
 
     // Çok aşamalı değer taraması (Cheat-Engine akışı — tamamen kendi sandbox buffer'ında!)
     set scan = memedit.scan_i32(buf, 100)
-    print($"[6] İlk Tarama (değer=100): {memedit.scan_count(scan)} adres bulundu")
+    print(!"[6] İlk Tarama (değer=100): {memedit.scan_count(scan)} adres bulundu")
     debug.assert(memedit.scan_count(scan) == 2, "2 eslesme bulunmaliydi!")
 
     // Oyun içinde altın 100 -> 145 oldu, skor 100 kaldı
     memedit.write_i32(buf, 32, 145)
     set remaining = memedit.next_scan_increased(scan)
     set gold_offset = memedit.scan_get(scan, 0)
-    print($"[7] Artan Değer Taraması: {remaining} adres kaldı -> Offset 0x20 ({gold_offset})")
+    print(!"[7] Artan Değer Taraması: {remaining} adres kaldı -> Offset 0x20 ({gold_offset})")
     debug.assert(remaining == 1 && gold_offset == 32, "Altin adresi 32 bulunmaliydi!")
 
     // Altını güvenle 5000 yap, diff al, sonra Undo ile geri al!
     memedit.write_i32(buf, gold_offset, 5000)
     debug.assert(memedit.read_i32(buf, gold_offset) == 5000, "Altin 5000 olmaliydi!")
-    print($"[8] Snapshot Diff ({memedit.diff_count(buf, snap0)} bayt değişti):")
+    print(!"[8] Snapshot Diff ({memedit.diff_count(buf, snap0)} bayt değişti):")
     print(memedit.diff_summary(buf, snap0))
 
     // AOB Wildcard Pattern Tarama ("DE AD ?? EF 13 ??")
     set pscan = memedit.scan_pattern(buf, "DE AD ?? EF 13 ??")
     debug.assert(memedit.scan_count(pscan) == 1 && memedit.scan_get(pscan, 0) == 64, "AOB pattern 64'te bulunmaliydi!")
-    print($"[9] AOB Pattern 'DE AD ?? EF 13 ??' bulundu -> Offset {memedit.scan_get(pscan, 0)}")
+    print(!"[9] AOB Pattern 'DE AD ?? EF 13 ??' bulundu -> Offset {memedit.scan_get(pscan, 0)}")
 
     // Undo (5000 -> 145) & Snapshot Restore (145 -> 100)
     memedit.undo(buf)

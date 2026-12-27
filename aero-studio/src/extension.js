@@ -76,15 +76,18 @@ const SEMANTIC_LEGEND = new vscode.SemanticTokensLegend(["namespace", "type", "f
 // ============================================================================
 
 function findAeroExe() {
+  const isTrusted = vscode.workspace.isTrusted !== false;
   const cfg = vscode.workspace.getConfiguration("aero");
-  const custom = cfg.get("compilerPath");
+  const custom = isTrusted ? cfg.get("compilerPath") : "";
   if (custom && fs.existsSync(custom)) return custom;
 
-  const folders = vscode.workspace.workspaceFolders || [];
-  for (const f of folders) {
-    for (const rel of ["target/release/aero.exe", "target/debug/aero.exe", "aero.exe"]) {
-      const candidate = path.join(f.uri.fsPath, rel);
-      if (fs.existsSync(candidate)) return candidate;
+  if (isTrusted) {
+    const folders = vscode.workspace.workspaceFolders || [];
+    for (const f of folders) {
+      for (const rel of ["target/release/aero.exe", "target/debug/aero.exe", "aero.exe"]) {
+        const candidate = path.join(f.uri.fsPath, rel);
+        if (fs.existsSync(candidate)) return candidate;
+      }
     }
   }
 
@@ -894,8 +897,8 @@ function activate(context) {
       try {
         fs.mkdirSync(liveCheckDir, { recursive: true });
         const ext = doc.languageId === "aero-arc" ? ".arc" : ".ar";
-        const hash = crypto.createHash("md5").update(doc.uri.toString()).digest("hex").slice(0, 10);
-        tempFile = path.join(liveCheckDir, `live_${hash}${ext}`);
+        const nonce = crypto.randomBytes(6).toString("hex");
+        tempFile = path.join(liveCheckDir, `live_${nonce}${ext}`);
         fs.writeFileSync(tempFile, docText, "utf8");
         targetFile = tempFile;
       } catch (_) {
@@ -1188,7 +1191,8 @@ function activate(context) {
         const range = document.getWordRangeAtPosition(position);
         if (!range) return null;
         const word = document.getText(range);
-        const re = new RegExp(`\\b(?:function|fn|struct|enum|set|const|module)\\s+${word}\\b`);
+        const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const re = new RegExp(`\\b(?:function|fn|struct|enum|set|const|module)\\s+${esc}\\b`);
         for (let i = 0; i < document.lineCount; i++) {
           if (re.test(document.lineAt(i).text)) {
             return new vscode.Location(document.uri, new vscode.Position(i, 0));
@@ -1202,10 +1206,11 @@ function activate(context) {
         const range = document.getWordRangeAtPosition(position);
         if (!range) return [];
         const word = document.getText(range);
+        const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const locs = [];
-        const re = new RegExp(`\\b${word}\\b`, "g");
+        const re = new RegExp(`\\b${esc}\\b`, "g");
         for (let i = 0; i < document.lineCount; i++) {
-          const line = document.lineAt(i).text;
+          const line = stripStringsAndCommentsKeepOffsets(document.lineAt(i).text);
           let m;
           while ((m = re.exec(line)) !== null) {
             locs.push(new vscode.Location(document.uri, new vscode.Range(i, m.index, i, m.index + word.length)));
@@ -1219,10 +1224,11 @@ function activate(context) {
         const range = document.getWordRangeAtPosition(position);
         if (!range) return null;
         const word = document.getText(range);
+        const esc = word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
         const edit = new vscode.WorkspaceEdit();
-        const re = new RegExp(`\\b${word}\\b`, "g");
+        const re = new RegExp(`\\b${esc}\\b`, "g");
         for (let i = 0; i < document.lineCount; i++) {
-          const line = document.lineAt(i).text;
+          const line = stripStringsAndCommentsKeepOffsets(document.lineAt(i).text);
           let m;
           while ((m = re.exec(line)) !== null) {
             edit.replace(document.uri, new vscode.Range(i, m.index, i, m.index + word.length), newName);
@@ -1240,7 +1246,7 @@ function activate(context) {
           const tySet = new Set(AERO_TYPES);
           const re = /\b[A-Za-z_][A-Za-z0-9_]*\b/g;
           for (let i = 0; i < document.lineCount; i++) {
-            const text = document.lineAt(i).text;
+            const text = stripStringsAndCommentsKeepOffsets(document.lineAt(i).text);
             let m;
             while ((m = re.exec(text)) !== null) {
               const w = m[0];
@@ -1312,9 +1318,13 @@ function activate(context) {
       const term = getOrCreateAeroTerminal(fileDir);
       term.show(true);
 
-      // Runs cleanly as `aero hello.ar` (with quotes only if filename contains spaces)
-      const quotedArg = /\s/.test(fileBase) ? `"${fileBase}"` : fileBase;
-      term.sendText(`aero ${quotedArg}`, true);
+      // Safe filename check & quoting to prevent shell command injection
+      const safeArg = formatSafeTerminalArg(fileBase);
+      if (!safeArg) {
+        vscode.window.showErrorMessage("Güvenlik uyarısı: Dosya adı geçersiz kabuk karakterleri içeriyor.");
+        return;
+      }
+      term.sendText(`aero ${safeArg}`, true);
     }),
 
     vscode.commands.registerCommand("aero.build", async (resourceUri) => {
@@ -1333,10 +1343,14 @@ function activate(context) {
       const wsRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       const cwd = targetPath ? path.dirname(targetPath) : (wsRoot || process.cwd());
       const arg = targetPath ? path.basename(targetPath) : "build.arc";
+      const safeArg = formatSafeTerminalArg(arg);
+      if (!safeArg) {
+        vscode.window.showErrorMessage("Güvenlik uyarısı: ARC dosya adı geçersiz kabuk karakterleri içeriyor.");
+        return;
+      }
       const term = getOrCreateAeroTerminal(cwd);
       term.show(true);
-      const quotedArg = /\s/.test(arg) ? `"${arg}"` : arg;
-      term.sendText(`aero ${quotedArg}`, true);
+      term.sendText(`aero ${safeArg}`, true);
     }),
 
     vscode.commands.registerCommand("aero.check", async () => {
@@ -1397,6 +1411,41 @@ function activate(context) {
       vscode.window.showInformationMessage("AERO projesi oluşturuldu (src/main.ar + build.arc).");
     })
   );
+}
+
+function stripStringsAndCommentsKeepOffsets(line) {
+  let out = "";
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inStr) {
+      out += " ";
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inStr = false;
+      }
+    } else if (ch === "/" && line[i + 1] === "/") {
+      out += " ".repeat(line.length - i);
+      break;
+    } else if (ch === "\"") {
+      inStr = true;
+      out += " ";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function formatSafeTerminalArg(fileName) {
+  if (!fileName || /[;&|`$<>()\r\n\0"']/.test(fileName)) {
+    return null;
+  }
+  return /\s/.test(fileName) ? `"${fileName}"` : fileName;
 }
 
 function deactivate() {}

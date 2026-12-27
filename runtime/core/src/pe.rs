@@ -93,7 +93,7 @@ fn rva_to_off(rva: u32, sections: &[PeSection]) -> Option<usize> {
         if rva >= s.virtual_address && rva < s.virtual_address.saturating_add(span) {
             let delta = rva - s.virtual_address;
             if delta < s.raw_size {
-                return Some((s.raw_offset + delta) as usize);
+                return s.raw_offset.checked_add(delta).map(|v| v as usize);
             }
         }
     }
@@ -146,6 +146,10 @@ fn parse_pe_bytes(path: String, data: &[u8]) -> ParsedPe {
         0x10B => false,
         _ => return out,
     };
+    let min_opt_size = if is_64 { 112 } else { 96 };
+    if (opt_size as usize) < min_opt_size || opt.saturating_add(opt_size as usize) > data.len() {
+        return out;
+    }
 
     out.valid = true;
     out.is_64 = is_64;

@@ -617,9 +617,14 @@ fn exec_inner(start: uint64, end: uint64, depth: int32) {
         while op < e && peek8(op) != 61 && peek8(op) != 62 && peek8(op) != 60 { op = op + 1 }
         if op < e {
             set c: byte = peek8(op)
-            set rs: uint64 = op + 1; if rs < e && peek8(rs) == 61 { rs = rs + 1 }
+            set rs: uint64 = op + 1
+            set has_eq: bool = rs < e && peek8(rs) == 61
+            if has_eq { rs = rs + 1 }
             set l: int64 = eval_slice(p, op); set r: int64 = eval_slice(rs, e)
-            set ok: bool = c == 61 ? (l == r) : (c == 62 ? (l > r) : (l < r))
+            set ok: bool = false
+            if c == 61 { ok = (l == r) }
+            else if c == 62 { ok = has_eq ? (l >= r) : (l > r) }
+            else { ok = has_eq ? (l <= r) : (l < r) }
             term_set_col(ok ? COL_GREEN : COL_RED); term_println(ok ? "true" : "false"); term_set_col(COL_WHITE)
         }
         return

@@ -162,12 +162,25 @@ impl<'a> LlvmEmitter<'a> {
         self.emit_entry_point();
     }
 
+    fn llvm_abi_type(t: &Type) -> String {
+        if *t == Type::Bool {
+            "i1 zeroext".to_string()
+        } else {
+            t.llvm_type()
+        }
+    }
+
     fn emit_extern_decl(&mut self, name: &str, params: &[Type], ret: &Type) {
         if !self.declared_externs.insert(name.to_string()) {
             return;
         }
-        let ps: Vec<String> = params.iter().map(|t| t.llvm_type()).collect();
-        let _ = writeln!(self.out, "declare {} @{}({})", ret.llvm_type(), name, ps.join(", "));
+        let ps: Vec<String> = params.iter().map(Self::llvm_abi_type).collect();
+        let ret_s = if *ret == Type::Bool {
+            "zeroext i1".to_string()
+        } else {
+            ret.llvm_type()
+        };
+        let _ = writeln!(self.out, "declare {} @{}({})", ret_s, name, ps.join(", "));
     }
 
     fn emit_function(&mut self, func: &IrFunction) {
@@ -179,11 +192,15 @@ impl<'a> LlvmEmitter<'a> {
             "define internal "
         };
 
-        let ret_ty = func.ret_type.llvm_type();
+        let ret_ty = if func.ret_type == Type::Bool {
+            "zeroext i1".to_string()
+        } else {
+            func.ret_type.llvm_type()
+        };
         let params: Vec<String> = func
             .params
             .iter()
-            .map(|(_, reg, ty)| format!("{} %r{}", ty.llvm_type(), reg))
+            .map(|(_, reg, ty)| format!("{} %r{}", Self::llvm_abi_type(ty), reg))
             .collect();
 
         let _ = writeln!(
@@ -329,7 +346,7 @@ impl<'a> LlvmEmitter<'a> {
                     }
                     IrBinOp::Neq => {
                         if is_fp {
-                            format!("fcmp one {} %r{}, %r{}", op_lt, lhs, rhs)
+                            format!("fcmp une {} %r{}, %r{}", op_lt, lhs, rhs)
                         } else {
                             format!("icmp ne {} %r{}, %r{}", op_lt, lhs, rhs)
                         }
@@ -411,6 +428,14 @@ impl<'a> LlvmEmitter<'a> {
                 }
                 let op = if from_ty.is_float() && to_ty.is_float() {
                     if to_ty.bit_width() > from_ty.bit_width() { "fpext" } else { "fptrunc" }
+                } else if from_ty.is_float() && *to_ty == Type::Bool {
+                    let _ = writeln!(self.out, "  %r{} = fcmp une {} %r{}, 0.0", dst, fl, src);
+                    return;
+                } else if fl == "ptr" && *to_ty == Type::Bool {
+                    let _ = writeln!(self.out, "  %r{} = icmp ne ptr %r{}, null", dst, src);
+                    return;
+                } else if *from_ty == Type::Bool && to_ty.is_float() {
+                    "uitofp"
                 } else if from_ty.is_float() && to_ty.is_integer() {
                     if to_ty.is_signed() { "fptosi" } else { "fptoui" }
                 } else if from_ty.is_integer() && to_ty.is_float() {
@@ -420,6 +445,8 @@ impl<'a> LlvmEmitter<'a> {
                 } else if from_ty.is_integer() && *to_ty == Type::Bool {
                     let _ = writeln!(self.out, "  %r{} = icmp ne {} %r{}, 0", dst, fl, src);
                     return;
+                } else if matches!(from_ty, Type::Enum(_)) && to_ty.is_integer() {
+                    if to_ty.bit_width() > 32 { "sext" } else { "trunc" }
                 } else if fl == "ptr" && to_ty.is_integer() {
                     "ptrtoint"
                 } else if from_ty.is_integer() && tl == "ptr" {
@@ -439,14 +466,19 @@ impl<'a> LlvmEmitter<'a> {
             } => {
                 let arg_str: Vec<String> = args
                     .iter()
-                    .map(|(r, t)| format!("{} %r{}", t.llvm_type(), r))
+                    .map(|(r, t)| format!("{} %r{}", Self::llvm_abi_type(t), r))
                     .collect();
+                let ret_s = if *ret_ty == Type::Bool {
+                    "zeroext i1".to_string()
+                } else {
+                    ret_ty.llvm_type()
+                };
                 if let Some(d) = dst {
                     let _ = writeln!(
                         self.out,
                         "  %r{} = call {} @{}({})",
                         d,
-                        ret_ty.llvm_type(),
+                        ret_s,
                         callee,
                         arg_str.join(", ")
                     );
@@ -454,7 +486,7 @@ impl<'a> LlvmEmitter<'a> {
                     let _ = writeln!(
                         self.out,
                         "  call {} @{}({})",
-                        ret_ty.llvm_type(),
+                        ret_s,
                         callee,
                         arg_str.join(", ")
                     );
@@ -603,14 +635,32 @@ impl<'a> LlvmEmitter<'a> {
             }
             IrInst::ArrayPush { arr, val, elem_ty } => {
                 match elem_ty {
-                    Type::Int32 | Type::UInt32 | Type::Char => {
+                    Type::Int32 | Type::UInt32 | Type::Char | Type::Enum(_) => {
                         let _ = writeln!(self.out, "  call void @aero_arr_push_i32(ptr %r{}, i32 %r{})", arr, val);
                     }
                     Type::Float64 => {
                         let _ = writeln!(self.out, "  call void @aero_arr_push_f64(ptr %r{}, double %r{})", arr, val);
                     }
-                    Type::String | Type::Struct(_) | Type::Array(_) | Type::Pointer(_) => {
+                    Type::Float32 => {
+                        let tmp = self.fresh_tmp();
+                        let _ = writeln!(self.out, "  {} = fpext float %r{} to double", tmp, val);
+                        let _ = writeln!(self.out, "  call void @aero_arr_push_f64(ptr %r{}, double {})", arr, tmp);
+                    }
+                    Type::String
+                    | Type::Struct(_)
+                    | Type::Array(_)
+                    | Type::Pointer(_)
+                    | Type::Reference(_)
+                    | Type::Optional(_)
+                    | Type::Map(_)
+                    | Type::Function { .. } => {
                         let _ = writeln!(self.out, "  call void @aero_arr_push_ptr(ptr %r{}, ptr %r{})", arr, val);
+                    }
+                    Type::Int8 | Type::UInt8 | Type::Byte | Type::Int16 | Type::UInt16 | Type::Bool => {
+                        let tmp = self.fresh_tmp();
+                        let ext = if elem_ty.is_signed() { "sext" } else { "zext" };
+                        let _ = writeln!(self.out, "  {} = {} {} %r{} to i64", tmp, ext, elem_ty.llvm_type(), val);
+                        let _ = writeln!(self.out, "  call void @aero_arr_push_i64(ptr %r{}, i64 {})", arr, tmp);
                     }
                     _ => {
                         let _ = writeln!(self.out, "  call void @aero_arr_push_i64(ptr %r{}, i64 %r{})", arr, val);
@@ -618,7 +668,7 @@ impl<'a> LlvmEmitter<'a> {
                 }
             }
             IrInst::InlineAsm { template } => {
-                let esc = template.replace('\\', "\\\\").replace('"', "\\\"");
+                let esc = escape_llvm_bytes(template.as_bytes());
                 let _ = writeln!(
                     self.out,
                     "  call void asm sideeffect \"{}\", \"~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}\"()",
@@ -733,9 +783,11 @@ impl<'a> LlvmEmitter<'a> {
                 }
             }
             Terminator::CondBr { cond, then_bb, else_bb } => {
-                let t = labels.get(then_bb).map(|s| s.as_str()).unwrap_or("entry");
-                let e = labels.get(else_bb).map(|s| s.as_str()).unwrap_or("entry");
-                let _ = writeln!(self.out, "  br i1 %r{}, label %{}, label %{}", cond, t, e);
+                if let (Some(t), Some(e)) = (labels.get(then_bb), labels.get(else_bb)) {
+                    let _ = writeln!(self.out, "  br i1 %r{}, label %{}, label %{}", cond, t, e);
+                } else {
+                    let _ = writeln!(self.out, "  unreachable");
+                }
             }
             Terminator::Ret(None) => {
                 let _ = writeln!(self.out, "  ret void");
@@ -759,13 +811,22 @@ impl<'a> LlvmEmitter<'a> {
                     if um.ret_type == Type::Void {
                         let _ = writeln!(self.out, "  call void @aero_user_main()");
                         let _ = writeln!(self.out, "  ret i32 0");
-                    } else if um.ret_type == Type::Int32 {
+                    } else if um.ret_type == Type::Int32 || um.ret_type == Type::UInt32 {
                         let _ = writeln!(self.out, "  %rc = call i32 @aero_user_main()");
                         let _ = writeln!(self.out, "  ret i32 %rc");
-                    } else {
-                        let _ = writeln!(self.out, "  %rc64 = call {} @aero_user_main()", um.ret_type.llvm_type());
-                        let _ = writeln!(self.out, "  %rc = trunc {} %rc64 to i32", um.ret_type.llvm_type());
+                    } else if um.ret_type.is_integer() || um.ret_type == Type::Bool {
+                        let ret_s = if um.ret_type == Type::Bool { "zeroext i1".to_string() } else { um.ret_type.llvm_type() };
+                        let _ = writeln!(self.out, "  %rc_raw = call {} @aero_user_main()", ret_s);
+                        if um.ret_type.bit_width() < 32 {
+                            let ext = if um.ret_type.is_signed() { "sext" } else { "zext" };
+                            let _ = writeln!(self.out, "  %rc = {} {} %rc_raw to i32", ext, um.ret_type.llvm_type());
+                        } else {
+                            let _ = writeln!(self.out, "  %rc = trunc {} %rc_raw to i32", um.ret_type.llvm_type());
+                        }
                         let _ = writeln!(self.out, "  ret i32 %rc");
+                    } else {
+                        let _ = writeln!(self.out, "  %_ = call {} @aero_user_main()", um.ret_type.llvm_type());
+                        let _ = writeln!(self.out, "  ret i32 0");
                     }
                 } else {
                     let _ = writeln!(self.out, "  ret i32 0");
@@ -1060,7 +1121,7 @@ entry:
                 self.out,
                 r#"define internal void @__aero_os_memcpy64(i64 %dst, i64 %src, i64 %qwords) {{
 entry:
-  call void asm sideeffect "cld; rep movsq", "{{rdi}},{{rsi}},{{rcx}},~{{rdi}},~{{rsi}},~{{rcx}},~{{memory}},~{{dirflag}}"(i64 %dst, i64 %src, i64 %qwords)
+  %_ = call {{ i64, i64, i64 }} asm sideeffect "cld; rep movsq", "=&{{rdi}},=&{{rsi}},=&{{rcx}},0,1,2,~{{memory}},~{{dirflag}}"(i64 %dst, i64 %src, i64 %qwords)
   ret void
 }}
 "#
@@ -1072,7 +1133,7 @@ entry:
                 self.out,
                 r#"define internal void @__aero_os_memset32(i64 %dst, i32 %val, i64 %dwords) {{
 entry:
-  call void asm sideeffect "cld; rep stosl", "{{rdi}},{{eax}},{{rcx}},~{{rdi}},~{{rcx}},~{{memory}},~{{dirflag}}"(i64 %dst, i32 %val, i64 %dwords)
+  %_ = call {{ i64, i64 }} asm sideeffect "cld; rep stosl", "=&{{rdi}},=&{{rcx}},0,{{eax}},1,~{{memory}},~{{dirflag}}"(i64 %dst, i32 %val, i64 %dwords)
   ret void
 }}
 "#
@@ -1118,21 +1179,21 @@ fn format_llvm_float(v: f64, ty: &Type) -> String {
 pub fn find_llvm_clang() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AERO_LLVM_CLANG") {
         let pb = PathBuf::from(p);
-        if pb.exists() {
+        if pb.is_file() {
             return Some(pb);
         }
     }
     let default = PathBuf::from(r"C:\Program Files\LLVM\bin\clang.exe");
-    if default.exists() {
+    if default.is_file() {
         return Some(default);
     }
-    // Try PATH lookup
-    if let Ok(out) = Command::new("where").arg("clang").output() {
-        if out.status.success() {
-            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                let p = PathBuf::from(first.trim());
-                if p.exists() {
-                    return Some(p);
+    // Safe PATH lookup without invoking `where` (avoids Windows CWD binary planting)
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in ["clang.exe", "clang"] {
+                let cand = dir.join(name);
+                if cand.is_file() {
+                    return Some(cand);
                 }
             }
         }

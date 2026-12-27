@@ -407,6 +407,8 @@ impl<'a> Lexer<'a> {
         if ch == '\n' {
             self.line += 1;
             self.column = 1;
+        } else if ch == '\t' {
+            self.column += 4;
         } else {
             self.column += 1;
         }
@@ -543,11 +545,19 @@ impl<'a> Lexer<'a> {
                         hex.push(c);
                     }
                     self.advance();
+                } else if c.is_ascii_alphanumeric() {
+                    return Err(AeroError::new(
+                        "E103",
+                        ErrorCategory::Lexer,
+                        Span::new(&self.file, line, col, hex.len() + 3),
+                        format!("Invalid digit '{}' in hexadecimal literal '0x{}{}'.", c, hex, c),
+                        "Use only hex digits (0-9, a-f, A-F).",
+                    ));
                 } else {
                     break;
                 }
             }
-            let val = i64::from_str_radix(&hex, 16).map_err(|_| {
+            let uval = u64::from_str_radix(&hex, 16).map_err(|_| {
                 AeroError::new(
                     "E103",
                     ErrorCategory::Lexer,
@@ -557,7 +567,7 @@ impl<'a> Lexer<'a> {
                 )
             })?;
             return Ok(Token {
-                kind: TokenKind::IntLit(val),
+                kind: TokenKind::IntLit(uval as i64),
                 span: Span::new(&self.file, line, col, hex.len() + 2),
             });
         }
@@ -573,11 +583,19 @@ impl<'a> Lexer<'a> {
                         bin.push(c);
                     }
                     self.advance();
+                } else if c.is_ascii_alphanumeric() {
+                    return Err(AeroError::new(
+                        "E103",
+                        ErrorCategory::Lexer,
+                        Span::new(&self.file, line, col, bin.len() + 3),
+                        format!("Invalid digit '{}' in binary literal '0b{}{}'.", c, bin, c),
+                        "Use only binary digits (0, 1).",
+                    ));
                 } else {
                     break;
                 }
             }
-            let val = i64::from_str_radix(&bin, 2).map_err(|_| {
+            let uval = u64::from_str_radix(&bin, 2).map_err(|_| {
                 AeroError::new(
                     "E103",
                     ErrorCategory::Lexer,
@@ -587,7 +605,7 @@ impl<'a> Lexer<'a> {
                 )
             })?;
             return Ok(Token {
-                kind: TokenKind::IntLit(val),
+                kind: TokenKind::IntLit(uval as i64),
                 span: Span::new(&self.file, line, col, bin.len() + 2),
             });
         }
@@ -603,11 +621,19 @@ impl<'a> Lexer<'a> {
                         oct.push(c);
                     }
                     self.advance();
+                } else if c.is_ascii_alphanumeric() {
+                    return Err(AeroError::new(
+                        "E103",
+                        ErrorCategory::Lexer,
+                        Span::new(&self.file, line, col, oct.len() + 3),
+                        format!("Invalid digit '{}' in octal literal '0o{}{}'.", c, oct, c),
+                        "Use only octal digits (0-7).",
+                    ));
                 } else {
                     break;
                 }
             }
-            let val = i64::from_str_radix(&oct, 8).map_err(|_| {
+            let uval = u64::from_str_radix(&oct, 8).map_err(|_| {
                 AeroError::new(
                     "E103",
                     ErrorCategory::Lexer,
@@ -617,7 +643,7 @@ impl<'a> Lexer<'a> {
                 )
             })?;
             return Ok(Token {
-                kind: TokenKind::IntLit(val),
+                kind: TokenKind::IntLit(uval as i64),
                 span: Span::new(&self.file, line, col, oct.len() + 2),
             });
         }

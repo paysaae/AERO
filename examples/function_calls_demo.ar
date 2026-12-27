@@ -26,7 +26,7 @@ function Player.heal(self, amount: int32 = 10) {
 }
 
 function Player.describe(self) -> string {
-    return $"{self.name} ({self.hp} HP)"
+    return !"{self.name} ({self.hp} HP)"
 }
 
 // Higher-order function returning a function pointer
@@ -55,7 +55,7 @@ function main() {
     debug.assert(p.hp == 85, "default method arg failed")
     p.heal(BONUS_HP)
     debug.assert(p.hp == 110, "method heal failed")
-    print($"[Method+StructReturn] {p.describe()}")
+    print(!"[Method+StructReturn] {p.describe()}")
 
     // 3. Chained expression call: function returning function pointer -> called immediately!
     set r_add = pick_op(true)(19, 23)
@@ -67,14 +67,14 @@ function main() {
     set box = TaskBox { compute: mul32 }
     set r_field = box.compute(6, 7)
     debug.assert(r_field == 42, "struct fn field call failed")
-    print($"[Chained+FieldCalls] pick_op(true)={r_add}, pick_op(false)={r_mul}, box.compute={r_field}")
+    print(!"[Chained+FieldCalls] pick_op(true)={r_add}, pick_op(false)={r_mul}, box.compute={r_field}")
 
     // 5. Fluent string instance methods!
     set clean = "  hello aero  ".trim().upper().replace("AERO", "NATIVE")
     debug.assert(clean.starts_with("HELLO"), "starts_with failed")
     debug.assert(clean.ends_with("NATIVE"), "ends_with failed")
     debug.assert(clean.contains("NATIVE"), "contains failed")
-    print($"[StringMethods] '{clean}' (len={clean.len()})")
+    print(!"[StringMethods] '{clean}' (len={clean.len()})")
 
     print("ALL FUNCTION CALLS & LANGUAGE UPGRADES PASSED!")
 }

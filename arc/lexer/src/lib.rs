@@ -172,7 +172,6 @@ impl ArcLexer {
                         match esc {
                             '\\' => s.push('\\'),
                             '"' => s.push('"'),
-                            'n' => s.push('\n'),
                             other => {
                                 s.push('\\');
                                 s.push(other);

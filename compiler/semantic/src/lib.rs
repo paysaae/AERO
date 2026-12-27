@@ -252,18 +252,47 @@ impl SemanticAnalyzer {
         }
     }
 
-    fn resolve_module_path(&self, base_dir: &Path, raw: &str) -> PathBuf {
-        let direct = base_dir.join(raw);
-        if direct.exists() {
-            return direct;
+    fn resolve_module_path(&self, base_dir: &Path, raw: &str) -> Option<PathBuf> {
+        use std::path::Component;
+        if raw.is_empty() || raw.starts_with("\\\\") || raw.contains('\0') {
+            return None;
         }
-        for inc in &self.include_dirs {
-            let cand = inc.join(raw);
-            if cand.exists() {
-                return cand;
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            return None;
+        }
+        let mut depth: i32 = 0;
+        for comp in p.components() {
+            match comp {
+                Component::Prefix(_) | Component::RootDir => return None,
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                Component::Normal(_) => depth += 1,
             }
         }
-        direct
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("ar"))
+            != Some(true)
+        {
+            return None;
+        }
+        let direct = base_dir.join(p);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        for inc in &self.include_dirs {
+            let cand = inc.join(p);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        Some(direct)
     }
 
     fn load_module_recursive(
@@ -274,10 +303,6 @@ impl SemanticAnalyzer {
     ) -> String {
         let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
 
-        if let Some(existing_id) = self.loaded_paths.get(&canon) {
-            return existing_id.clone();
-        }
-
         if self.visiting.contains(&canon) {
             self.diagnostics.push(AeroError::new(
                 "E305",
@@ -287,6 +312,10 @@ impl SemanticAnalyzer {
                 "Break the circular connect(...) reference by extracting shared definitions into a separate module.",
             ));
             return String::new();
+        }
+
+        if let Some(existing_id) = self.loaded_paths.get(&canon) {
+            return existing_id.clone();
         }
 
         let src = match fs::read_to_string(&canon) {
@@ -350,7 +379,16 @@ impl SemanticAnalyzer {
         for item in &program.items {
             match item {
                 Item::ModuleConnect(mc) => {
-                    let target_path = self.resolve_module_path(base_dir, &mc.path);
+                    let Some(target_path) = self.resolve_module_path(base_dir, &mc.path) else {
+                        self.diagnostics.push(AeroError::new(
+                            "E306",
+                            ErrorCategory::Semantic,
+                            mc.span.clone(),
+                            format!("Invalid or unsafe module path '{}': absolute, UNC, parent-escaping, or non-.ar paths are forbidden.", mc.path),
+                            "Use a relative '.ar' path inside the project or configured ARC 'include' directories.",
+                        ));
+                        continue;
+                    };
                     let target_id =
                         self.load_module_recursive(&target_path, false, Some(mc.span.clone()));
                     aliases.insert(mc.alias.clone(), target_id);
@@ -577,7 +615,17 @@ impl SemanticAnalyzer {
                 }
             }
         }
+        let has_freestanding_entry = modules_snapshot.iter().any(|m| {
+            m.program.items.iter().any(|it| {
+                matches!(
+                    it,
+                    Item::Function(f) if f.is_kernel || f.is_driver || f.is_interrupt
+                )
+            })
+        });
         for m in &modules_snapshot {
+            self.const_scopes.clear();
+            self.const_scopes.push(HashSet::new());
             let mut top_scopes: Vec<HashMap<String, Type>> = vec![HashMap::new()];
             for (alias, target_id) in &m.aliases {
                 top_scopes[0].insert(alias.clone(), Type::Module(target_id.clone()));
@@ -588,7 +636,7 @@ impl SemanticAnalyzer {
             // Pre-register top-level `const` declarations so functions can reference them anywhere
             for item in &m.program.items {
                 if let Item::TopLevelStmt(Stmt::SetDecl { name, is_const: true, ty, value, span }) = item {
-                    let vt = self.check_expr(value, &m.id, &top_scopes, false);
+                    let vt = self.check_expr(value, &m.id, &top_scopes, has_freestanding_entry);
                     let ft = match ty {
                         Some(t) => self.resolve_type_expr(t, &m.id, span),
                         None => vt,
@@ -615,7 +663,7 @@ impl SemanticAnalyzer {
                                 scopes.last_mut().unwrap().insert(pname.clone(), pty.clone());
                             }
                             let mut in_loop = false;
-                            let mut in_unsafe = false;
+                            let mut in_unsafe = has_freestanding_entry || f.is_kernel || f.is_driver || f.is_interrupt;
                             for stmt in &f.body {
                                 self.check_stmt(stmt, &m.id, &mut scopes, &sig.return_type, &mut in_loop, &mut in_unsafe);
                             }
@@ -625,7 +673,7 @@ impl SemanticAnalyzer {
                     Item::TopLevelStmt(Stmt::SetDecl { is_const: true, .. }) => {}
                     Item::TopLevelStmt(stmt) => {
                         let mut in_loop = false;
-                        let mut in_unsafe = false;
+                        let mut in_unsafe = has_freestanding_entry;
                         self.check_stmt(stmt, &m.id, &mut top_scopes, &Type::Void, &mut in_loop, &mut in_unsafe);
                     }
                     _ => {}
@@ -645,9 +693,25 @@ impl SemanticAnalyzer {
     ) {
         match stmt {
             Stmt::SetDecl { name, is_const, ty, value, span } => {
-                let val_ty = self.check_expr(value, mod_id, scopes, *in_unsafe);
-                let final_ty = if let Some(explicit) = ty {
-                    let resolved = self.resolve_type_expr(explicit, mod_id, span);
+                let explicit_ty = ty.as_ref().map(|t| self.resolve_type_expr(t, mod_id, span));
+                let val_ty = if let (Some(Type::Array(expected_elem)), Expr::ArrayLit { elements, .. }) = (&explicit_ty, value) {
+                    for el in elements {
+                        let et = self.check_expr(el, mod_id, scopes, *in_unsafe);
+                        if et != Type::Unknown && !expected_elem.is_assignable_from(&et) {
+                            self.diagnostics.push(AeroError::new(
+                                "E301",
+                                ErrorCategory::Type,
+                                el.span(),
+                                format!("Array literal element type mismatch: expected '{}', found '{}'.", expected_elem, et),
+                                format!("Ensure all elements are assignable to '{}'.", expected_elem),
+                            ));
+                        }
+                    }
+                    Type::Array(expected_elem.clone())
+                } else {
+                    self.check_expr(value, mod_id, scopes, *in_unsafe)
+                };
+                let final_ty = if let Some(resolved) = explicit_ty {
                     if !resolved.is_assignable_from(&val_ty) && val_ty != Type::Unknown {
                         self.diagnostics.push(AeroError::new(
                             "E301",
@@ -693,7 +757,11 @@ impl SemanticAnalyzer {
                 }
             }
             Stmt::Assign { target, op: _, value, span } => {
-                if let Expr::Ident(tname, _) = target {
+                let mut root = target;
+                while let Expr::FieldAccess { object, .. } | Expr::Index { object, .. } = root {
+                    root = object;
+                }
+                if let Expr::Ident(tname, _) = root {
                     if self.is_const_var(tname) {
                         self.diagnostics.push(AeroError::new(
                             "E319",
@@ -703,6 +771,21 @@ impl SemanticAnalyzer {
                             "Use 'set' instead of 'const' if this variable needs to change.",
                         ));
                     }
+                }
+                if !matches!(
+                    target,
+                    Expr::Ident(_, _)
+                        | Expr::FieldAccess { .. }
+                        | Expr::Index { .. }
+                        | Expr::Unary { op: UnaryOp::Deref, .. }
+                ) {
+                    self.diagnostics.push(AeroError::new(
+                        "E319",
+                        ErrorCategory::Semantic,
+                        span.clone(),
+                        "Invalid assignment target (must be a variable, field, index, or dereference).".to_string(),
+                        "Assign to a mutable variable, struct field, or array element.",
+                    ));
                 }
                 let target_ty = self.check_expr(target, mod_id, scopes, *in_unsafe);
                 let val_ty = self.check_expr(value, mod_id, scopes, *in_unsafe);
@@ -728,23 +811,38 @@ impl SemanticAnalyzer {
                     ));
                 }
                 scopes.push(HashMap::new());
+                self.const_scopes.push(HashSet::new());
                 for s in then_body {
                     self.check_stmt(s, mod_id, scopes, expected_ret, in_loop, in_unsafe);
                 }
+                self.const_scopes.pop();
                 scopes.pop();
                 for (ec, eb) in else_ifs {
-                    let _ = self.check_expr(ec, mod_id, scopes, *in_unsafe);
+                    let ecty = self.check_expr(ec, mod_id, scopes, *in_unsafe);
+                    if ecty != Type::Bool && ecty != Type::Unknown && !ecty.is_integer() {
+                        self.diagnostics.push(AeroError::new(
+                            "E310",
+                            ErrorCategory::Type,
+                            ec.span(),
+                            format!("Condition in 'elif' must be 'bool', found '{}'.", ecty),
+                            "Use a comparison or boolean expression.",
+                        ));
+                    }
                     scopes.push(HashMap::new());
+                    self.const_scopes.push(HashSet::new());
                     for s in eb {
                         self.check_stmt(s, mod_id, scopes, expected_ret, in_loop, in_unsafe);
                     }
+                    self.const_scopes.pop();
                     scopes.pop();
                 }
                 if let Some(eb) = else_body {
                     scopes.push(HashMap::new());
+                    self.const_scopes.push(HashSet::new());
                     for s in eb {
                         self.check_stmt(s, mod_id, scopes, expected_ret, in_loop, in_unsafe);
                     }
+                    self.const_scopes.pop();
                     scopes.pop();
                 }
             }
@@ -908,7 +1006,17 @@ impl SemanticAnalyzer {
                 *in_unsafe = prev;
                 scopes.pop();
             }
-            Stmt::InlineAsm { .. } => {}
+            Stmt::InlineAsm { span, .. } => {
+                if !*in_unsafe {
+                    self.diagnostics.push(AeroError::new(
+                        "E307",
+                        ErrorCategory::Semantic,
+                        span.clone(),
+                        "Inline assembly 'asm(...)' requires an 'unsafe { ... }' block.",
+                        "Wrap inline assembly in unsafe { ... }.",
+                    ));
+                }
+            }
             Stmt::AddFile { path, span } => {
                 let pt = self.check_expr(path, mod_id, scopes, *in_unsafe);
                 if pt != Type::String && pt != Type::Unknown {
@@ -1184,32 +1292,45 @@ impl SemanticAnalyzer {
                     if (name == "min" || name == "max") && args.len() == 2 {
                         let t0 = self.check_expr(&args[0], mod_id, scopes, in_unsafe);
                         let t1 = self.check_expr(&args[1], mod_id, scopes, in_unsafe);
-                        return Type::common_numeric(&t0, &t1).unwrap_or(t0);
+                        let common = Type::common_numeric(&t0, &t1).unwrap_or(Type::Int64);
+                        return if common.is_float() { Type::Float64 } else { Type::Int64 };
                     }
                     if name == "abs" && args.len() == 1 {
-                        return self.check_expr(&args[0], mod_id, scopes, in_unsafe);
+                        let t0 = self.check_expr(&args[0], mod_id, scopes, in_unsafe);
+                        return if t0.is_float() { Type::Float64 } else { Type::Int64 };
                     }
                     // Bare-metal Volatile MMIO intrinsics
                     if matches!(name.as_str(), "poke8" | "poke16" | "poke32" | "poke64") && args.len() == 2 {
+                        if !in_unsafe {
+                            self.diagnostics.push(AeroError::new(
+                                "E307",
+                                ErrorCategory::Semantic,
+                                span.clone(),
+                                format!("Volatile MMIO write '{}' requires an 'unsafe {{ ... }}' block.", name),
+                                "Wrap raw memory writes in unsafe { ... }.",
+                            ));
+                        }
                         let _ = self.check_expr(&args[0], mod_id, scopes, in_unsafe);
                         let _ = self.check_expr(&args[1], mod_id, scopes, in_unsafe);
                         return Type::Void;
                     }
-                    if name == "peek8" && args.len() == 1 {
+                    if matches!(name.as_str(), "peek8" | "peek16" | "peek32" | "peek64") && args.len() == 1 {
+                        if !in_unsafe {
+                            self.diagnostics.push(AeroError::new(
+                                "E307",
+                                ErrorCategory::Semantic,
+                                span.clone(),
+                                format!("Volatile MMIO read '{}' requires an 'unsafe {{ ... }}' block.", name),
+                                "Wrap raw memory reads in unsafe { ... }.",
+                            ));
+                        }
                         let _ = self.check_expr(&args[0], mod_id, scopes, in_unsafe);
-                        return Type::UInt8;
-                    }
-                    if name == "peek16" && args.len() == 1 {
-                        let _ = self.check_expr(&args[0], mod_id, scopes, in_unsafe);
-                        return Type::UInt16;
-                    }
-                    if name == "peek32" && args.len() == 1 {
-                        let _ = self.check_expr(&args[0], mod_id, scopes, in_unsafe);
-                        return Type::UInt32;
-                    }
-                    if name == "peek64" && args.len() == 1 {
-                        let _ = self.check_expr(&args[0], mod_id, scopes, in_unsafe);
-                        return Type::UInt64;
+                        return match name.as_str() {
+                            "peek8" => Type::UInt8,
+                            "peek16" => Type::UInt16,
+                            "peek32" => Type::UInt32,
+                            _ => Type::UInt64,
+                        };
                     }
                 }
 
@@ -1242,7 +1363,7 @@ impl SemanticAnalyzer {
                             ));
                             return Type::Unknown;
                         }
-                        Type::StdNamespace(ns) => return self.check_std_call(&ns, field, &arg_types, span),
+                        Type::StdNamespace(ns) => return self.check_std_call(&ns, field, &arg_types, span, in_unsafe),
                         Type::Array(elem_ty) => {
                             return match field.as_str() {
                                 "len" => Type::Int64,
@@ -1357,7 +1478,20 @@ impl SemanticAnalyzer {
                         }
                         Type::Unknown
                     }
-                    Type::Enum(ename) => Type::Enum(ename),
+                    Type::Enum(ename) => {
+                        if let Some(info) = self.enums.get(&ename) {
+                            if !info.variants.iter().any(|v| v == field) {
+                                self.diagnostics.push(AeroError::new(
+                                    "E316",
+                                    ErrorCategory::Type,
+                                    span.clone(),
+                                    format!("Enum '{}' has no variant '{}'.", ename, field),
+                                    "Check the enum definition.",
+                                ));
+                            }
+                        }
+                        Type::Enum(ename)
+                    }
                     Type::Array(_) | Type::String if field == "len" => Type::Int64,
                     _ => Type::Unknown,
                 }
@@ -1375,7 +1509,19 @@ impl SemanticAnalyzer {
                     ));
                 }
                 match ot {
-                    Type::Array(elem) | Type::Pointer(elem) => *elem,
+                    Type::Array(elem) => *elem,
+                    Type::Pointer(elem) => {
+                        if !in_unsafe {
+                            self.diagnostics.push(AeroError::new(
+                                "E307",
+                                ErrorCategory::Semantic,
+                                span.clone(),
+                                "Raw pointer indexing requires an 'unsafe { ... }' block.",
+                                "Wrap pointer indexing in unsafe { ... }.",
+                            ));
+                        }
+                        *elem
+                    }
                     Type::String => Type::Byte,
                     _ => Type::Unknown,
                 }
@@ -1481,7 +1627,7 @@ impl SemanticAnalyzer {
         }
     }
 
-    fn check_std_call(&mut self, ns: &str, func: &str, args: &[Type], span: &Span) -> Type {
+    fn check_std_call(&mut self, ns: &str, func: &str, args: &[Type], span: &Span, in_unsafe: bool) -> Type {
         // Strict compile-time ABI verification for native mod hook callbacks
         if ns == "modding" {
             let is_i64 = |t: &Type| matches!(t, Type::Int | Type::Int64);
@@ -1576,135 +1722,58 @@ impl SemanticAnalyzer {
                 _ => {}
             }
         }
-        match (ns, func) {
-            // 1. math
-            ("math", "sqrt" | "sin" | "cos" | "tan" | "abs" | "floor" | "ceil" | "round" | "pow" | "min" | "max" | "log" | "exp" | "clamp" | "lerp" | "sign" | "pi" | "e") => Type::Float64,
-            ("math", "abs_int" | "min_int" | "max_int" | "pow_int" | "gcd" | "lcm") => Type::Int64,
-            // 2. time
-            ("time", "now_ms" | "now_sec" | "perf_ns") => Type::Int64,
-            ("time", "sleep_ms") => Type::Void,
-            // 3. random
-            ("random", "int" | "range") => Type::Int64,
-            ("random", "float") => Type::Float64,
-            ("random", "seed") => Type::Void,
-            // 4. string
-            ("string", "len" | "to_int" | "index_of") => Type::Int64,
-            ("string", "to_float") => Type::Float64,
-            ("string", "concat" | "from_int" | "from_float" | "upper" | "lower" | "trim" | "replace" | "pop_char" | "split_left" | "split_right" | "repeat" | "reverse" | "substring" | "char_at") => Type::String,
-            ("string", "equals" | "contains" | "starts_with" | "ends_with") => Type::Bool,
-            // 5. filesystem
-            ("filesystem", "exists" | "write_text" | "append_text" | "create_file" | "delete_file" | "create_dir" | "copy_file") => Type::Bool,
-            ("filesystem", "read_text" | "list_dir") => Type::String,
-            ("filesystem", "file_size") => Type::Int64,
-            // 6. system
-            ("system", "os_name" | "arch" | "cwd" | "env_get" | "read_line" | "exec" | "args" | "platform_info") => Type::String,
-            ("system", "cpu_count") => Type::Int64,
-            ("system", "exit") => Type::Void,
-            // 7. memory & 8. process
-            ("memory", "get" | "is_running") => Type::Bool,
-            ("memory", "pid") => Type::Int64,
-            ("memory", "info" | "status") => Type::String,
-            ("process", "exists" | "exists_pid" | "is_protected") => Type::Bool,
-            ("process", "list" | "name_by_pid" | "exe_path") => Type::String,
-            ("process", "current_pid" | "start") => Type::Int64,
-            // 9. ui (full Win32 native dark-mode widget set!)
-            ("ui", "begin" | "run" | "size" | "background" | "at" | "set_text" | "set_progress" | "set_visible" | "set_color" | "menu" | "row" | "column" | "listbox_clear" | "listbox_add" | "listbox_select" | "on_init" | "set_timer" | "state_set" | "state_set_str") => Type::Void,
-            ("ui", "text" | "heading" | "btn" | "input" | "checkbox" | "slider" | "progress" | "dropdown" | "panel" | "tabs" | "image" | "listbox" | "textarea" | "slider_value" | "dropdown_index" | "listbox_selected" | "state_get") => Type::Int64,
-            ("ui", "input_value" | "state_get_str" | "clipboard_get") => Type::String,
-            ("ui", "checkbox_value" | "clipboard_set") => Type::Bool,
-            // 10. collections (HashMap, HashSet, Queue, Stack, LinkedList, BinaryHeap)
-            ("collections", "map_new" | "map_len" | "set_new" | "set_len" | "queue_new" | "queue_pop" | "queue_len" | "stack_new" | "stack_pop" | "stack_len" | "list_new" | "list_pop_front" | "list_len" | "heap_new" | "heap_pop" | "heap_len") => Type::Int64,
-            ("collections", "map_get") => Type::String,
-            ("collections", "map_has" | "map_remove" | "set_has" | "set_remove") => Type::Bool,
-            ("collections", "map_set" | "map_free" | "set_add" | "queue_push" | "stack_push" | "list_push_back" | "list_push_front" | "heap_push") => Type::Void,
-            // 11. json
-            ("json", "parse_valid" | "get_bool") => Type::Bool,
-            ("json", "get_string" | "object_to_string") => Type::String,
-            ("json", "get_int" | "object_new") => Type::Int64,
-            ("json", "object_set_str" | "object_set_int" | "object_free") => Type::Void,
-            // 12. thread
-            ("thread", "spawn" | "current_id" | "atomic_new" | "atomic_add" | "atomic_load") => Type::Int64,
-            ("thread", "join" | "atomic_store" | "sleep_ms") => Type::Void,
-            // 13. network
-            ("network", "tcp_listen" | "tcp_accept" | "tcp_connect" | "tcp_send") => Type::Int64,
-            ("network", "tcp_recv" | "http_get" | "http_post") => Type::String,
-            ("network", "tcp_close") => Type::Void,
-            // 14. database
-            ("database", "open" | "count") => Type::Int64,
-            ("database", "put" | "has" | "delete" | "save") => Type::Bool,
-            ("database", "get") => Type::String,
-            ("database", "close") => Type::Void,
-            // 15. graphics (Live Win32 Screen Framebuffer + Offscreen Canvas + BMP)
-            ("graphics", "window" | "canvas_new") => Type::Int64,
-            ("graphics", "present" | "close" | "clear" | "clear_rgb" | "set_pixel" | "set_pixel_rgb" | "fill_rect" | "draw_rect" | "draw_circle" | "draw_line" | "draw_text" | "canvas_free") => Type::Void,
-            ("graphics", "is_open" | "mouse_down" | "save_bmp") => Type::Bool,
-            ("graphics", "mouse_x" | "mouse_y") => Type::Int32,
-            ("graphics", "poll_chars") => Type::String,
-            // 16. keyboard & 17. mouse
-            ("keyboard", "is_key_down") => Type::Bool,
-            ("mouse", "x" | "y") => Type::Int32,
-            ("mouse", "is_left_down" | "is_right_down") => Type::Bool,
-            // 18. hardware
-            ("hardware", "cpu_cores" | "total_ram_mb" | "avail_ram_mb") => Type::Int64,
-            ("hardware", "arch") => Type::String,
-            // 19. audio
-            ("audio", "write_sine_wav" | "beep") => Type::Bool,
-            // 20. debug
-            ("debug", "assert") => Type::Void,
-            // 21. ai (Neural Networks + Adam, Brain Visualizer, Neuroevolution, From-Scratch GPT Transformer, Local GPU LLM, Tensors, Chatbot, Q-Learning)
-            ("ai", "net_new" | "mlp_new" | "dataset_new" | "dataset_len" | "mlp_predict_class" | "mlp_load" | "tensor_new" | "tensor_rand" | "tensor_matmul" | "tensor_add" | "tensor_relu" | "tensor_softmax" | "bot_new" | "bot_load" | "qlearn_new" | "evo_new" | "evo_synapse_count" | "llm_new" | "gpt_new" | "gpt_load_dataset" | "gpt_param_count" | "gpt_corpus_len" | "gpt_epoch" | "gpt_load") => Type::Int64,
-            ("ai", "mlp_layer_count" | "mlp_layer_size" | "qlearn_choose" | "qlearn_best" | "evo_next_gen" | "evo_neuron_count" | "evo_generation" | "gpt_build_vocab" | "gpt_vocab_size") => Type::Int32,
-            ("ai", "mlp_train" | "mlp_step" | "mlp_predict2" | "mlp_weight" | "mlp_activation" | "tensor_get" | "tensor_dot" | "tensor_cosine_sim" | "bot_confidence" | "evo_think" | "evo_best_fitness" | "gpt_step" | "gpt_train" | "gpt_last_loss") => Type::Float64,
-            ("ai", "mlp_predict") => Type::Array(Box::new(Type::Float64)),
-            ("ai", "bot_reply" | "bot_intent" | "llm_chat" | "gpt_reply") => Type::String,
-            ("ai", "mlp_save" | "bot_save" | "llm_available" | "gpt_save") => Type::Bool,
-            ("ai", "net_add_layer" | "mlp_set_lr" | "draw_brain" | "dataset_add" | "dataset_add2_1" | "dataset_free" | "mlp_free" | "tensor_set" | "tensor_free" | "bot_learn" | "bot_train" | "bot_free" | "qlearn_update" | "qlearn_free" | "evo_set_fitness" | "evo_draw_brain" | "evo_free" | "llm_set_host" | "llm_clear" | "llm_free" | "gpt_add_pair" | "gpt_set_lr" | "gpt_draw_attention" | "gpt_free") => Type::Void,
-            // 22. crypto (Native SHA-256, FNV-1a, Base64, Hex, UUID v4)
-            ("crypto", "sha256" | "base64_encode" | "base64_decode" | "hex_encode" | "hex_decode" | "uuid_v4") => Type::String,
-            ("crypto", "fnv1a") => Type::Int64,
-            // 23. cpu (Freestanding x86_64 Bare-Metal CPU & I/O Port Intrinsics)
-            ("cpu", "hlt" | "cli" | "sti" | "nop" | "pause" | "io_wait" | "reboot" | "write_cr3" | "out8" | "out16" | "out32" | "memcpy64" | "memset32") => Type::Void,
-            ("cpu", "exec_code") => Type::Int64,
-            ("cpu", "rdtsc" | "read_cr0" | "read_cr2" | "read_cr3") => Type::UInt64,
-            ("cpu", "in8") => Type::UInt8,
-            ("cpu", "in16") => Type::UInt16,
-            ("cpu", "in32") => Type::UInt32,
-            // 24. vga (Freestanding Bare-Metal 80x25 Text Mode 0xB8000)
-            ("vga", "clear" | "put_at" | "print_at" | "cursor") => Type::Void,
-            ("vga", "color") => Type::UInt8,
-            // 25. serial (Freestanding COM1 0x3F8 UART Driver)
-            ("serial", "init" | "write_byte" | "print" | "println") => Type::Void,
-            // 26. ps2 (Freestanding PS/2 Keyboard Hardware Controller 0x64/0x60)
-            ("ps2", "has_key") => Type::Bool,
-            ("ps2", "read_scancode") => Type::UInt8,
-            // 27. modding (Safe Capability-Based Modding SDK, Opt-In State Registry, Native Hooks & .amod Patch Loader)
-            ("modding", "expose_int" | "expose_float" | "expose_bool" | "expose_str" | "has_state" | "get_bool" | "set_int" | "set_float" | "set_bool" | "set_str" | "register_mod" | "enable_mod" | "is_enabled" | "require_mod" | "begin_mod" | "has_permission" | "unhook" | "rollback_state" | "load_patch_file") => Type::Bool,
-            ("modding", "get_int" | "mod_count" | "on" | "on_notify" | "on_filter" | "emit" | "emit_notify" | "emit_filter" | "snapshot_state" | "violation_count") => Type::Int64,
-            ("modding", "get_float") => Type::Float64,
-            ("modding", "get_str" | "list_states" | "list_mods" | "active_mod" | "audit_log") => Type::String,
-            ("modding", "end_mod" | "clear_audit" | "reset") => Type::Void,
-            // 28. memedit (Safe In-Process Sandboxed Memory Buffer & Save-File Editor, Multi-Pass Parallel Scanner across BYTE/WORD/INT/INT64/FLOAT/DOUBLE/STRING/UTF16/AOB/POINTER/ALL, Freeze Engine, Pointer Chain, Formula & Who-Writes Watchpoints)
-            ("memedit", "alloc" | "load_file" | "size" | "read_u8" | "read_i16" | "read_u16" | "read_i32" | "read_u32" | "read_i64" | "scan_unknown_init" | "scan_u8" | "scan_i16" | "scan_u16" | "scan_i32" | "scan_i32_parallel" | "scan_i64" | "scan_i64_parallel" | "scan_f32" | "scan_f64" | "scan_str" | "scan_utf16" | "scan_pattern" | "scan_pattern_parallel" | "scan_pointer" | "scan_all_values" | "scan_typed" | "next_scan_typed" | "apply_all" | "resolve_chain" | "parse_hex" | "next_scan_u8" | "next_scan_i16" | "next_scan_u16" | "next_scan_i32" | "next_scan_i64" | "next_scan_f32" | "next_scan_f64" | "next_scan_changed" | "next_scan_unchanged" | "next_scan_increased" | "next_scan_decreased" | "scan_count" | "scan_get" | "snapshot" | "diff_count" | "undo_depth" | "freeze_add" | "freeze_tick" | "freeze_count" | "watch_add" | "watch_hit_count") => Type::Int64,
-            ("memedit", "read_f32" | "read_f64" | "eval_formula") => Type::Float64,
-            ("memedit", "save_file" | "is_readonly" | "write_u8" | "write_i16" | "write_u16" | "write_i32" | "write_u32" | "write_i64" | "write_f32" | "write_f64" | "write_str" | "write_utf16" | "write_typed" | "patch_bytes" | "restore" | "undo" | "eval_condition" | "freeze_remove" | "freeze_set_enabled" | "watch_remove") => Type::Bool,
-            ("memedit", "sha256" | "read_str" | "read_utf16" | "read_typed" | "scan_get_type" | "scan_format_row" | "hex_dump" | "diff_summary" | "to_hex" | "freeze_list" | "watch_summary" | "watch_log" | "watch_list") => Type::String,
-            ("memedit", "set_readonly" | "free" | "scan_free" | "snapshot_free" | "freeze_clear" | "watch_set_tag" | "watch_clear_tag" | "watch_reset" | "watch_clear") => Type::Void,
-            // 29. pe (Read-Only Static Windows PE32 / PE32+ File Analyzer)
-            ("pe", "open" | "machine" | "subsystem" | "entry_rva" | "image_base" | "section_count" | "section_va" | "section_size" | "import_count" | "export_count" | "export_rva" | "branch_calls" | "branch_jmps") => Type::Int64,
-            ("pe", "is_valid" | "is_64") => Type::Bool,
-            ("pe", "section_name" | "import_dll" | "import_func" | "export_name" | "summary") => Type::String,
-            ("pe", "close") => Type::Void,
-            _ => {
-                self.diagnostics.push(AeroError::new(
-                    "E318",
-                    ErrorCategory::Semantic,
-                    span.clone(),
-                    format!("Unknown standard library function '{}.{}'.", ns, func),
-                    "Check AERO_STANDARD_LIBRARY.md for available functions.",
-                ));
-                Type::Unknown
+
+        let Some(sig) = aero_types::stdlib::lookup_std_fn(ns, func) else {
+            self.diagnostics.push(AeroError::new(
+                "E318",
+                ErrorCategory::Semantic,
+                span.clone(),
+                format!("Unknown standard library function '{}.{}'.", ns, func),
+                "Check AERO_STANDARD_LIBRARY.md for available functions.",
+            ));
+            return Type::Unknown;
+        };
+
+        if sig.requires_unsafe && !in_unsafe {
+            self.diagnostics.push(AeroError::new(
+                "E307",
+                ErrorCategory::Semantic,
+                span.clone(),
+                format!("Low-level intrinsic '{}.{}' requires an 'unsafe {{ ... }}' block.", ns, func),
+                "Wrap low-level CPU/MMIO calls in unsafe { ... }.",
+            ));
+        }
+
+        if args.len() != sig.params.len() {
+            self.diagnostics.push(AeroError::new(
+                "E302",
+                ErrorCategory::Type,
+                span.clone(),
+                format!("Standard library function '{}.{}' expects {} argument(s), found {}.", ns, func, sig.params.len(), args.len()),
+                "Check the argument count against AERO_STANDARD_LIBRARY.md.",
+            ));
+        } else {
+            for (idx, (expected, actual)) in sig.params.iter().zip(args.iter()).enumerate() {
+                if *actual == Type::Unknown {
+                    continue;
+                }
+                let callback_ok = matches!(expected, Type::Pointer(inner) if **inner == Type::Void)
+                    && matches!(actual, Type::Function { .. } | Type::Pointer(_));
+                if !callback_ok && !expected.is_assignable_from(actual) {
+                    self.diagnostics.push(AeroError::new(
+                        "E301",
+                        ErrorCategory::Type,
+                        span.clone(),
+                        format!(
+                            "Type mismatch for argument {} of '{}.{}': expected '{}', found '{}'.",
+                            idx + 1, ns, func, expected, actual
+                        ),
+                        format!("Pass a value of type '{}'.", expected),
+                    ));
+                }
             }
         }
+        sig.ret
     }
 }
 
@@ -2052,7 +2121,7 @@ fn rewrite_expr_generics(
                     if let Some(tpl) = fn_tpls.get(fn_name).cloned() {
                         if tpl.type_params.len() == type_args.len() {
                             let mangled = mangle_generic(fn_name, type_args);
-                            if !out_fns.contains_key(&mangled) {
+                            if !out_fns.contains_key(&mangled) && out_fns.len() < 1024 {
                                 let map: HashMap<String, TypeExpr> = tpl
                                     .type_params
                                     .iter()
@@ -2068,6 +2137,8 @@ fn rewrite_expr_generics(
                                 if let Some(rt) = &mut cloned.return_type {
                                     *rt = subst_type(rt, &map);
                                 }
+                                // Insert placeholder BEFORE recursing to prevent stack overflow on recursive generics!
+                                out_fns.insert(mangled.clone(), cloned.clone());
                                 for s in &mut cloned.body {
                                     subst_stmt(s, &map);
                                     rewrite_stmt_generics(s, fn_tpls, struct_tpls, out_fns, out_structs);

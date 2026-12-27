@@ -176,6 +176,7 @@ struct FnBuilder {
     scopes: Vec<HashMap<String, (VReg, Type)>>,
     loop_stack: Vec<(BlockId, BlockId)>, // (continue_bb, break_bb)
     defer_stack: Vec<Vec<Stmt>>,
+    in_defer: bool,
 }
 
 impl FnBuilder {
@@ -207,6 +208,7 @@ impl FnBuilder {
             scopes: vec![HashMap::new()],
             loop_stack: Vec::new(),
             defer_stack: Vec::new(),
+            in_defer: false,
         };
         // Spill parameters into stack allocas so they are mutable and SSA-promoted cleanly by LLVM mem2reg!
         for (pname, preg, pty) in ir_params {
@@ -473,12 +475,27 @@ impl IrLowerer {
     ) -> Result<(), AeroError> {
         match stmt {
             Stmt::SetDecl { name, ty, value, .. } => {
-                let (mut val_reg, val_ty) = self.lower_expr(value, mod_id, aliases, fb)?;
-                let target_ty = if let Some(te) = ty {
-                    self.resolve_type_expr_simple(te, mod_id)
+                let explicit_ty = ty.as_ref().map(|te| self.resolve_type_expr_simple(te, mod_id));
+                let (mut val_reg, val_ty) = if let (Some(Type::Array(ref elem_ty)), Expr::ArrayLit { elements, .. }) = (&explicit_ty, value) {
+                    let mut lowered = Vec::with_capacity(elements.len());
+                    for e in elements {
+                        lowered.push(self.lower_expr(e, mod_id, aliases, fb)?);
+                    }
+                    let len_reg = fb.fresh_vreg();
+                    fb.emit(IrInst::ConstInt { dst: len_reg, ty: Type::Int64, value: lowered.len() as i64 });
+                    let arr_reg = fb.fresh_vreg();
+                    fb.emit(IrInst::ArrayNew { dst: arr_reg, elem_ty: (**elem_ty).clone(), len: len_reg });
+                    for (i, (vreg, vty)) in lowered.into_iter().enumerate() {
+                        let idx_reg = fb.fresh_vreg();
+                        fb.emit(IrInst::ConstInt { dst: idx_reg, ty: Type::Int64, value: i as i64 });
+                        let vc = self.emit_cast_if_needed(vreg, &vty, elem_ty, fb);
+                        fb.emit(IrInst::ArraySet { arr: arr_reg, index: idx_reg, val: vc, elem_ty: (**elem_ty).clone() });
+                    }
+                    (arr_reg, Type::Array(elem_ty.clone()))
                 } else {
-                    val_ty.clone()
+                    self.lower_expr(value, mod_id, aliases, fb)?
                 };
+                let target_ty = explicit_ty.unwrap_or_else(|| val_ty.clone());
                 if let Type::Optional(ref inner_ty) = target_ty {
                     if !matches!(val_ty, Type::Optional(_)) {
                         let opt_ptr = fb.fresh_vreg();
@@ -1317,8 +1334,54 @@ impl IrLowerer {
                 ))
             }
             Expr::Binary { op, left, right, .. } => {
+                // True short-circuit evaluation for logical `&&` and `||`
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let res_slot = fb.fresh_vreg();
+                    fb.blocks[0].insts.insert(0, IrInst::Alloca { dst: res_slot, ty: Type::Bool });
+                    let (lreg, lty) = self.lower_expr(left, mod_id, aliases, fb)?;
+                    let lbool = self.to_bool(lreg, &lty, fb);
+                    fb.emit(IrInst::Store { ptr: res_slot, val: lbool, ty: Type::Bool });
+                    let rhs_bb = fb.new_block("sc_rhs");
+                    let merge_bb = fb.new_block("sc_merge");
+                    if *op == BinaryOp::And {
+                        fb.terminate(Terminator::CondBr { cond: lbool, then_bb: rhs_bb, else_bb: merge_bb });
+                    } else {
+                        fb.terminate(Terminator::CondBr { cond: lbool, then_bb: merge_bb, else_bb: rhs_bb });
+                    }
+                    fb.switch_to(rhs_bb);
+                    let (rreg, rty) = self.lower_expr(right, mod_id, aliases, fb)?;
+                    let rbool = self.to_bool(rreg, &rty, fb);
+                    fb.emit(IrInst::Store { ptr: res_slot, val: rbool, ty: Type::Bool });
+                    if !fb.is_terminated() {
+                        fb.terminate(Terminator::Br(merge_bb));
+                    }
+                    fb.switch_to(merge_bb);
+                    let dst = fb.fresh_vreg();
+                    fb.emit(IrInst::Load { dst, ptr: res_slot, ty: Type::Bool });
+                    return Ok((dst, Type::Bool));
+                }
+
                 let (lreg, lty) = self.lower_expr(left, mod_id, aliases, fb)?;
                 let (rreg, rty) = self.lower_expr(right, mod_id, aliases, fb)?;
+
+                // Handle `opt == null` / `opt != null` via OptionalHasValue instead of pointer comparison!
+                if matches!(op, BinaryOp::Eq | BinaryOp::Neq) {
+                    let opt_pair = match (&lty, &rty) {
+                        (Type::Optional(inner), Type::Null) => Some((lreg, inner.as_ref().clone())),
+                        (Type::Null, Type::Optional(inner)) => Some((rreg, inner.as_ref().clone())),
+                        _ => None,
+                    };
+                    if let Some((opt_ptr, inner_ty)) = opt_pair {
+                        let has_v = fb.fresh_vreg();
+                        fb.emit(IrInst::OptionalHasValue { dst: has_v, opt_ptr, inner_ty });
+                        if *op == BinaryOp::Eq {
+                            let inv = fb.fresh_vreg();
+                            fb.emit(IrInst::UnOp { dst: inv, op: IrUnOp::Not, src: has_v, ty: Type::Bool });
+                            return Ok((inv, Type::Bool));
+                        }
+                        return Ok((has_v, Type::Bool));
+                    }
+                }
 
                 if *op == BinaryOp::Add && lty == Type::String && rty == Type::String {
                     self.register_extern("aero_str_concat", vec![Type::String, Type::String], Type::String);
@@ -1504,6 +1567,20 @@ impl IrLowerer {
                             Type::Null => {
                                 let hv = fb.fresh_vreg();
                                 fb.emit(IrInst::ConstBool { dst: hv, value: false });
+                                hv
+                            }
+                            Type::Pointer(_) | Type::String => {
+                                let np = fb.fresh_vreg();
+                                fb.emit(IrInst::ConstNull { dst: np });
+                                let hv = fb.fresh_vreg();
+                                fb.emit(IrInst::BinOp {
+                                    dst: hv,
+                                    op: IrBinOp::Neq,
+                                    lhs: areg,
+                                    rhs: np,
+                                    ty: Type::Bool,
+                                    cmp_operand_ty: aty,
+                                });
                                 hv
                             }
                             _ => {
@@ -2330,540 +2407,16 @@ impl IrLowerer {
             return Ok((res, Type::UInt8));
         }
 
-        let (callee, param_tys, ret_ty): (&str, Vec<Type>, Type) = match (ns, func) {
-            ("math", "sqrt") => ("aero_math_sqrt", vec![Type::Float64], Type::Float64),
-            ("math", "sin") => ("aero_math_sin", vec![Type::Float64], Type::Float64),
-            ("math", "cos") => ("aero_math_cos", vec![Type::Float64], Type::Float64),
-            ("math", "tan") => ("aero_math_tan", vec![Type::Float64], Type::Float64),
-            ("math", "abs") => ("aero_math_abs", vec![Type::Float64], Type::Float64),
-            ("math", "floor") => ("aero_math_floor", vec![Type::Float64], Type::Float64),
-            ("math", "ceil") => ("aero_math_ceil", vec![Type::Float64], Type::Float64),
-            ("math", "pow") => ("aero_math_pow", vec![Type::Float64, Type::Float64], Type::Float64),
-            ("math", "min") => ("aero_math_min", vec![Type::Float64, Type::Float64], Type::Float64),
-            ("math", "max") => ("aero_math_max", vec![Type::Float64, Type::Float64], Type::Float64),
-            ("math", "log") => ("aero_math_log", vec![Type::Float64], Type::Float64),
-            ("math", "exp") => ("aero_math_exp", vec![Type::Float64], Type::Float64),
-            ("math", "clamp") => ("aero_math_clamp", vec![Type::Float64, Type::Float64, Type::Float64], Type::Float64),
-            ("math", "abs_int") => ("aero_math_abs_i64", vec![Type::Int64], Type::Int64),
-            ("math", "min_int") => ("aero_math_min_i64", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("math", "max_int") => ("aero_math_max_i64", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("math", "pow_int") => ("aero_math_pow_i64", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("math", "round") => ("aero_math_round", vec![Type::Float64], Type::Float64),
-            ("math", "lerp") => ("aero_math_lerp", vec![Type::Float64, Type::Float64, Type::Float64], Type::Float64),
-            ("math", "sign") => ("aero_math_sign", vec![Type::Float64], Type::Float64),
-            ("math", "gcd") => ("aero_math_gcd", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("math", "lcm") => ("aero_math_lcm", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("math", "pi") => ("aero_math_pi", vec![], Type::Float64),
-            ("math", "e") => ("aero_math_e", vec![], Type::Float64),
-
-            ("time", "now_ms") => ("aero_time_now_ms", vec![], Type::Int64),
-            ("time", "now_sec") => ("aero_time_now_sec", vec![], Type::Int64),
-            ("time", "perf_ns") => ("aero_time_perf_ns", vec![], Type::Int64),
-            ("time", "sleep_ms") => ("aero_time_sleep_ms", vec![Type::Int64], Type::Void),
-
-            ("random", "seed") => ("aero_rand_seed", vec![Type::Int64], Type::Void),
-            ("random", "int") => ("aero_rand_i64", vec![], Type::Int64),
-            ("random", "range") => ("aero_rand_range", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("random", "float") => ("aero_rand_f64", vec![], Type::Float64),
-
-            ("string", "len") => ("aero_str_len", vec![Type::String], Type::Int64),
-            ("string", "concat") => ("aero_str_concat", vec![Type::String, Type::String], Type::String),
-            ("string", "equals") => ("aero_str_eq", vec![Type::String, Type::String], Type::Bool),
-            ("string", "contains") => ("aero_str_contains", vec![Type::String, Type::String], Type::Bool),
-            ("string", "starts_with") => ("aero_str_starts_with", vec![Type::String, Type::String], Type::Bool),
-            ("string", "ends_with") => ("aero_str_ends_with", vec![Type::String, Type::String], Type::Bool),
-            ("string", "replace") => ("aero_str_replace", vec![Type::String, Type::String, Type::String], Type::String),
-            ("string", "pop_char") => ("aero_str_pop_char", vec![Type::String], Type::String),
-            ("string", "split_left") => ("aero_str_split_left", vec![Type::String, Type::String], Type::String),
-            ("string", "split_right") => ("aero_str_split_right", vec![Type::String, Type::String], Type::String),
-            ("string", "from_int") => ("aero_str_from_i64", vec![Type::Int64], Type::String),
-            ("string", "from_float") => ("aero_str_from_f64", vec![Type::Float64], Type::String),
-            ("string", "upper") => ("aero_str_upper", vec![Type::String], Type::String),
-            ("string", "lower") => ("aero_str_lower", vec![Type::String], Type::String),
-            ("string", "trim") => ("aero_str_trim", vec![Type::String], Type::String),
-            ("string", "to_int") => ("aero_str_to_i64", vec![Type::String], Type::Int64),
-            ("string", "to_float") => ("aero_str_to_f64", vec![Type::String], Type::Float64),
-            ("string", "repeat") => ("aero_str_repeat", vec![Type::String, Type::Int64], Type::String),
-            ("string", "reverse") => ("aero_str_reverse", vec![Type::String], Type::String),
-            ("string", "substring") => ("aero_str_substring", vec![Type::String, Type::Int64, Type::Int64], Type::String),
-            ("string", "index_of") => ("aero_str_index_of", vec![Type::String, Type::String], Type::Int64),
-            ("string", "char_at") => ("aero_str_char_at", vec![Type::String, Type::Int64], Type::String),
-
-            ("filesystem", "exists") => ("aero_fs_exists", vec![Type::String], Type::Bool),
-            ("filesystem", "write_text") => ("aero_fs_write_text", vec![Type::String, Type::String], Type::Bool),
-            ("filesystem", "append_text") => ("aero_fs_append_text", vec![Type::String, Type::String], Type::Bool),
-            ("filesystem", "read_text") => ("aero_fs_read_text", vec![Type::String], Type::String),
-            ("filesystem", "create_file") => ("aero_fs_add_file", vec![Type::String], Type::Bool),
-            ("filesystem", "delete_file") => ("aero_fs_delete_file", vec![Type::String], Type::Bool),
-            ("filesystem", "create_dir") => ("aero_fs_create_dir", vec![Type::String], Type::Bool),
-            ("filesystem", "list_dir") => ("aero_fs_list_dir", vec![Type::String], Type::String),
-            ("filesystem", "file_size") => ("aero_fs_file_size", vec![Type::String], Type::Int64),
-            ("filesystem", "copy_file") => ("aero_fs_copy_file", vec![Type::String, Type::String], Type::Bool),
-
-            ("system", "os_name") => ("aero_sys_os_name", vec![], Type::String),
-            ("system", "arch") => ("aero_sys_arch", vec![], Type::String),
-            ("system", "cwd") => ("aero_sys_cwd", vec![], Type::String),
-            ("system", "env_get") => ("aero_sys_env_get", vec![Type::String], Type::String),
-            ("system", "read_line") => ("aero_sys_read_line", vec![Type::String], Type::String),
-            ("system", "exec") => ("aero_sys_exec", vec![Type::String], Type::String),
-            ("system", "args") => ("aero_sys_args", vec![], Type::String),
-            ("system", "platform_info") => ("aero_sys_platform_info", vec![], Type::String),
-            ("system", "cpu_count") => ("aero_sys_cpu_count", vec![], Type::Int64),
-            ("system", "exit") => ("aero_sys_exit", vec![Type::Int32], Type::Void),
-
-            ("memory", "get") => ("aero_mem_get", vec![Type::String], Type::Bool),
-            ("memory", "pid") => ("aero_mem_pid", vec![], Type::Int64),
-            ("memory", "is_running") => ("aero_mem_is_running", vec![], Type::Bool),
-            ("memory", "status") => ("aero_mem_status", vec![], Type::String),
-            ("memory", "info") => ("aero_mem_info", vec![], Type::String),
-
-            ("process", "exists") => ("aero_proc_exists", vec![Type::String], Type::Bool),
-            ("process", "exists_pid") => ("aero_proc_exists_pid", vec![Type::Int64], Type::Bool),
-            ("process", "name_by_pid") => ("aero_proc_name_by_pid", vec![Type::Int64], Type::String),
-            ("process", "exe_path") => ("aero_proc_exe_path", vec![Type::Int64], Type::String),
-            ("process", "is_protected") => ("aero_proc_is_protected", vec![Type::Int64, Type::String], Type::Bool),
-            ("process", "current_pid") => ("aero_proc_current_pid", vec![], Type::Int64),
-            ("process", "list") => ("aero_proc_list", vec![], Type::String),
-            ("process", "start") => ("aero_proc_start", vec![Type::String, Type::String], Type::Int64),
-
-            // Full Win32 UI
-            ("ui", "begin") => ("aero_ui_window_begin", vec![Type::String], Type::Void),
-            ("ui", "run") => ("aero_ui_window_run", vec![], Type::Void),
-            ("ui", "size") => ("aero_ui_size", vec![Type::Int32, Type::Int32], Type::Void),
-            ("ui", "background") => ("aero_ui_background", vec![Type::String], Type::Void),
-            ("ui", "at") => ("aero_ui_at", vec![Type::Int32, Type::Int32, Type::Int32, Type::Int32], Type::Void),
-            ("ui", "text") => ("aero_ui_text", vec![Type::String], Type::Int64),
-            ("ui", "heading") => ("aero_ui_heading", vec![Type::String], Type::Int64),
-            ("ui", "btn") => ("aero_ui_btn", vec![Type::String, Type::Pointer(Box::new(Type::Void))], Type::Int64),
-            ("ui", "input") => ("aero_ui_input", vec![Type::String], Type::Int64),
-            ("ui", "checkbox") => ("aero_ui_checkbox", vec![Type::String], Type::Int64),
-            ("ui", "slider") => ("aero_ui_slider", vec![Type::Int32, Type::Int32, Type::Int32], Type::Int64),
-            ("ui", "progress") => ("aero_ui_progress", vec![Type::Int32], Type::Int64),
-            ("ui", "dropdown") => ("aero_ui_dropdown", vec![Type::String], Type::Int64),
-            ("ui", "panel") => ("aero_ui_panel", vec![Type::String, Type::Int32, Type::Int32], Type::Int64),
-            ("ui", "tabs") => ("aero_ui_tabs", vec![Type::String], Type::Int64),
-            ("ui", "image") => ("aero_ui_image", vec![Type::String, Type::Int32, Type::Int32], Type::Int64),
-            ("ui", "listbox") => ("aero_ui_listbox", vec![Type::Int32, Type::Int32], Type::Int64),
-            ("ui", "textarea") => ("aero_ui_textarea", vec![Type::String, Type::Int32, Type::Int32], Type::Int64),
-            ("ui", "menu") => ("aero_ui_menu", vec![Type::String], Type::Void),
-            ("ui", "row") => ("aero_ui_row", vec![], Type::Void),
-            ("ui", "column") => ("aero_ui_column", vec![], Type::Void),
-            ("ui", "input_value") => ("aero_ui_input_value", vec![Type::Int64], Type::String),
-            ("ui", "slider_value") => ("aero_ui_slider_value", vec![Type::Int64], Type::Int64),
-            ("ui", "checkbox_value") => ("aero_ui_checkbox_value", vec![Type::Int64], Type::Bool),
-            ("ui", "dropdown_index") => ("aero_ui_dropdown_index", vec![Type::Int64], Type::Int64),
-            ("ui", "listbox_clear") => ("aero_ui_listbox_clear", vec![Type::Int64], Type::Void),
-            ("ui", "listbox_add") => ("aero_ui_listbox_add", vec![Type::Int64, Type::String], Type::Void),
-            ("ui", "listbox_selected") => ("aero_ui_listbox_selected", vec![Type::Int64], Type::Int64),
-            ("ui", "listbox_select") => ("aero_ui_listbox_select", vec![Type::Int64, Type::Int32], Type::Void),
-            ("ui", "set_text") => ("aero_ui_set_text", vec![Type::Int64, Type::String], Type::Void),
-            ("ui", "set_progress") => ("aero_ui_set_progress", vec![Type::Int64, Type::Int32], Type::Void),
-            ("ui", "set_visible") => ("aero_ui_set_visible", vec![Type::Int64, Type::Bool], Type::Void),
-            ("ui", "set_color") => ("aero_ui_set_color", vec![Type::Int64, Type::String], Type::Void),
-            ("ui", "on_init") => ("aero_ui_on_init", vec![Type::Pointer(Box::new(Type::Void))], Type::Void),
-            ("ui", "set_timer") => ("aero_ui_set_timer", vec![Type::Int32, Type::Pointer(Box::new(Type::Void))], Type::Void),
-            ("ui", "state_set") => ("aero_ui_state_set", vec![Type::String, Type::Int64], Type::Void),
-            ("ui", "state_get") => ("aero_ui_state_get", vec![Type::String], Type::Int64),
-            ("ui", "state_set_str") => ("aero_ui_state_set_str", vec![Type::String, Type::String], Type::Void),
-            ("ui", "state_get_str") => ("aero_ui_state_get_str", vec![Type::String], Type::String),
-            ("ui", "clipboard_set") => ("aero_ui_clipboard_set", vec![Type::String], Type::Bool),
-            ("ui", "clipboard_get") => ("aero_ui_clipboard_get", vec![], Type::String),
-
-            // Collections: HashMap, HashSet, Queue, Stack, LinkedList, BinaryHeap
-            ("collections", "map_new") => ("aero_col_map_new", vec![], Type::Int64),
-            ("collections", "map_set") => ("aero_col_map_set", vec![Type::Int64, Type::String, Type::String], Type::Void),
-            ("collections", "map_get") => ("aero_col_map_get", vec![Type::Int64, Type::String], Type::String),
-            ("collections", "map_has") => ("aero_col_map_has", vec![Type::Int64, Type::String], Type::Bool),
-            ("collections", "map_remove") => ("aero_col_map_remove", vec![Type::Int64, Type::String], Type::Bool),
-            ("collections", "map_len") => ("aero_col_map_len", vec![Type::Int64], Type::Int64),
-            ("collections", "map_free") => ("aero_col_map_free", vec![Type::Int64], Type::Void),
-            ("collections", "set_new") => ("aero_col_set_new", vec![], Type::Int64),
-            ("collections", "set_add") => ("aero_col_set_add", vec![Type::Int64, Type::String], Type::Void),
-            ("collections", "set_has") => ("aero_col_set_has", vec![Type::Int64, Type::String], Type::Bool),
-            ("collections", "set_remove") => ("aero_col_set_remove", vec![Type::Int64, Type::String], Type::Bool),
-            ("collections", "set_len") => ("aero_col_set_len", vec![Type::Int64], Type::Int64),
-            ("collections", "queue_new") => ("aero_col_queue_new", vec![], Type::Int64),
-            ("collections", "queue_push") => ("aero_col_queue_push", vec![Type::Int64, Type::Int64], Type::Void),
-            ("collections", "queue_pop") => ("aero_col_queue_pop", vec![Type::Int64], Type::Int64),
-            ("collections", "queue_len") => ("aero_col_queue_len", vec![Type::Int64], Type::Int64),
-            ("collections", "stack_new") => ("aero_col_stack_new", vec![], Type::Int64),
-            ("collections", "stack_push") => ("aero_col_stack_push", vec![Type::Int64, Type::Int64], Type::Void),
-            ("collections", "stack_pop") => ("aero_col_stack_pop", vec![Type::Int64], Type::Int64),
-            ("collections", "stack_len") => ("aero_col_stack_len", vec![Type::Int64], Type::Int64),
-            ("collections", "list_new") => ("aero_col_list_new", vec![], Type::Int64),
-            ("collections", "list_push_back") => ("aero_col_list_push_back", vec![Type::Int64, Type::Int64], Type::Void),
-            ("collections", "list_push_front") => ("aero_col_list_push_front", vec![Type::Int64, Type::Int64], Type::Void),
-            ("collections", "list_pop_front") => ("aero_col_list_pop_front", vec![Type::Int64], Type::Int64),
-            ("collections", "list_len") => ("aero_col_list_len", vec![Type::Int64], Type::Int64),
-            ("collections", "heap_new") => ("aero_col_heap_new", vec![], Type::Int64),
-            ("collections", "heap_push") => ("aero_col_heap_push", vec![Type::Int64, Type::Int64], Type::Void),
-            ("collections", "heap_pop") => ("aero_col_heap_pop", vec![Type::Int64], Type::Int64),
-            ("collections", "heap_len") => ("aero_col_heap_len", vec![Type::Int64], Type::Int64),
-
-            // JSON
-            ("json", "parse_valid") => ("aero_json_parse_valid", vec![Type::String], Type::Bool),
-            ("json", "get_string") => ("aero_json_get_string", vec![Type::String, Type::String], Type::String),
-            ("json", "get_int") => ("aero_json_get_int", vec![Type::String, Type::String], Type::Int64),
-            ("json", "get_bool") => ("aero_json_get_bool", vec![Type::String, Type::String], Type::Bool),
-            ("json", "object_new") => ("aero_json_obj_new", vec![], Type::Int64),
-            ("json", "object_set_str") => ("aero_json_obj_set_str", vec![Type::Int64, Type::String, Type::String], Type::Void),
-            ("json", "object_set_int") => ("aero_json_obj_set_int", vec![Type::Int64, Type::String, Type::Int64], Type::Void),
-            ("json", "object_to_string") => ("aero_json_obj_to_str", vec![Type::Int64], Type::String),
-            ("json", "object_free") => ("aero_json_obj_free", vec![Type::Int64], Type::Void),
-
-            // Thread & Atomics
-            ("thread", "spawn") => ("aero_thread_spawn", vec![Type::Pointer(Box::new(Type::Void))], Type::Int64),
-            ("thread", "join") => ("aero_thread_join", vec![Type::Int64], Type::Void),
-            ("thread", "current_id") => ("aero_thread_current_id", vec![], Type::Int64),
-            ("thread", "sleep_ms") => ("aero_time_sleep_ms", vec![Type::Int64], Type::Void),
-            ("thread", "atomic_new") => ("aero_atomic_new", vec![Type::Int64], Type::Int64),
-            ("thread", "atomic_add") => ("aero_atomic_add", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("thread", "atomic_load") => ("aero_atomic_load", vec![Type::Int64], Type::Int64),
-            ("thread", "atomic_store") => ("aero_atomic_store", vec![Type::Int64, Type::Int64], Type::Void),
-
-            // Network (Native TCP + HTTP/1.1)
-            ("network", "tcp_listen") => ("aero_net_tcp_listen", vec![Type::String], Type::Int64),
-            ("network", "tcp_accept") => ("aero_net_tcp_accept", vec![Type::Int64], Type::Int64),
-            ("network", "tcp_connect") => ("aero_net_tcp_connect", vec![Type::String], Type::Int64),
-            ("network", "tcp_send") => ("aero_net_tcp_send", vec![Type::Int64, Type::String], Type::Int64),
-            ("network", "tcp_recv") => ("aero_net_tcp_recv", vec![Type::Int64, Type::Int64], Type::String),
-            ("network", "tcp_close") => ("aero_net_tcp_close", vec![Type::Int64], Type::Void),
-            ("network", "http_get") => ("aero_net_http_get", vec![Type::String], Type::String),
-            ("network", "http_post") => ("aero_net_http_post", vec![Type::String, Type::String], Type::String),
-
-            // Embedded Persistent Database
-            ("database", "open") => ("aero_db_open", vec![Type::String], Type::Int64),
-            ("database", "put") => ("aero_db_put", vec![Type::Int64, Type::String, Type::String], Type::Bool),
-            ("database", "get") => ("aero_db_get", vec![Type::Int64, Type::String], Type::String),
-            ("database", "has") => ("aero_db_has", vec![Type::Int64, Type::String], Type::Bool),
-            ("database", "delete") => ("aero_db_delete", vec![Type::Int64, Type::String], Type::Bool),
-            ("database", "count") => ("aero_db_count", vec![Type::Int64], Type::Int64),
-            ("database", "save") => ("aero_db_save", vec![Type::Int64], Type::Bool),
-            ("database", "close") => ("aero_db_close", vec![Type::Int64], Type::Void),
-
-            // Graphics: Live Win32 Screen Drawing + 2D Canvas + BMP Export
-            ("graphics", "window") => ("aero_gfx_window", vec![Type::String, Type::Int32, Type::Int32], Type::Int64),
-            ("graphics", "is_open") => ("aero_gfx_is_open", vec![Type::Int64], Type::Bool),
-            ("graphics", "present") => ("aero_gfx_present", vec![Type::Int64], Type::Void),
-            ("graphics", "close") => ("aero_gfx_close", vec![Type::Int64], Type::Void),
-            ("graphics", "mouse_x") => ("aero_gfx_mouse_x", vec![Type::Int64], Type::Int32),
-            ("graphics", "mouse_y") => ("aero_gfx_mouse_y", vec![Type::Int64], Type::Int32),
-            ("graphics", "mouse_down") => ("aero_gfx_mouse_down", vec![Type::Int64], Type::Bool),
-            ("graphics", "poll_chars") => ("aero_gfx_poll_chars", vec![Type::Int64], Type::String),
-            ("graphics", "canvas_new") => ("aero_gfx_canvas_new", vec![Type::Int32, Type::Int32], Type::Int64),
-            ("graphics", "clear") => ("aero_gfx_clear", vec![Type::Int64, Type::String], Type::Void),
-            ("graphics", "clear_rgb") => ("aero_gfx_clear_rgb", vec![Type::Int64, Type::Int32, Type::Int32, Type::Int32], Type::Void),
-            ("graphics", "set_pixel") => ("aero_gfx_set_pixel", vec![Type::Int64, Type::Int32, Type::Int32, Type::String], Type::Void),
-            ("graphics", "set_pixel_rgb") => ("aero_gfx_set_pixel_rgb", vec![Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::Int32], Type::Void),
-            ("graphics", "fill_rect") => ("aero_gfx_fill_rect", vec![Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::String], Type::Void),
-            ("graphics", "draw_rect") => ("aero_gfx_draw_rect", vec![Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::String], Type::Void),
-            ("graphics", "draw_circle") => ("aero_gfx_draw_circle", vec![Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::String], Type::Void),
-            ("graphics", "draw_line") => ("aero_gfx_draw_line", vec![Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::String], Type::Void),
-            ("graphics", "draw_text") => ("aero_gfx_draw_text", vec![Type::Int64, Type::Int32, Type::Int32, Type::String, Type::String], Type::Void),
-            ("graphics", "save_bmp") => ("aero_gfx_save_bmp", vec![Type::Int64, Type::String], Type::Bool),
-            ("graphics", "canvas_free") => ("aero_gfx_canvas_free", vec![Type::Int64], Type::Void),
-
-            // Keyboard & Mouse
-            ("keyboard", "is_key_down") => ("aero_kb_is_key_down", vec![Type::Int32], Type::Bool),
-            ("mouse", "x") => ("aero_mouse_x", vec![], Type::Int32),
-            ("mouse", "y") => ("aero_mouse_y", vec![], Type::Int32),
-            ("mouse", "is_left_down") => ("aero_mouse_is_left_down", vec![], Type::Bool),
-            ("mouse", "is_right_down") => ("aero_mouse_is_right_down", vec![], Type::Bool),
-
-            // Hardware Telemetry
-            ("hardware", "cpu_cores") => ("aero_sys_cpu_count", vec![], Type::Int64),
-            ("hardware", "total_ram_mb") => ("aero_hw_total_ram_mb", vec![], Type::Int64),
-            ("hardware", "avail_ram_mb") => ("aero_hw_avail_ram_mb", vec![], Type::Int64),
-            ("hardware", "arch") => ("aero_sys_arch", vec![], Type::String),
-
-            // Audio WAV Synthesizer & Beep
-            ("audio", "write_sine_wav") => ("aero_audio_write_sine_wav", vec![Type::String, Type::Float64, Type::Int32], Type::Bool),
-            ("audio", "beep") => ("aero_audio_beep", vec![Type::Int32, Type::Int32], Type::Bool),
-
-            ("debug", "assert") => ("aero_debug_assert", vec![Type::Bool, Type::String], Type::Void),
-
-            // AI: Neural Network (MLP + Adam), Tensors, Chatbot/Intent AI, Q-Learning RL
-            ("ai", "net_new") => ("aero_ai_net_new", vec![], Type::Int64),
-            ("ai", "net_add_layer") => ("aero_ai_net_add_layer", vec![Type::Int64, Type::Int32, Type::Int32, Type::String], Type::Void),
-            ("ai", "mlp_new") => ("aero_ai_mlp_new", vec![Type::Int32, Type::Int32, Type::Int32], Type::Int64),
-            ("ai", "mlp_set_lr") => ("aero_ai_mlp_set_lr", vec![Type::Int64, Type::Float64], Type::Void),
-            ("ai", "dataset_new") => ("aero_ai_dataset_new", vec![Type::Int32, Type::Int32], Type::Int64),
-            ("ai", "dataset_add") => ("aero_ai_dataset_add", vec![Type::Int64, Type::Array(Box::new(Type::Float64)), Type::Array(Box::new(Type::Float64))], Type::Void),
-            ("ai", "dataset_add2_1") => ("aero_ai_dataset_add2_1", vec![Type::Int64, Type::Float64, Type::Float64, Type::Float64], Type::Void),
-            ("ai", "dataset_len") => ("aero_ai_dataset_len", vec![Type::Int64], Type::Int64),
-            ("ai", "dataset_free") => ("aero_ai_dataset_free", vec![Type::Int64], Type::Void),
-            ("ai", "mlp_train") => ("aero_ai_mlp_train", vec![Type::Int64, Type::Int64, Type::Int32], Type::Float64),
-            ("ai", "mlp_step") => ("aero_ai_mlp_step", vec![Type::Int64, Type::Int64], Type::Float64),
-            ("ai", "mlp_layer_count") => ("aero_ai_mlp_layer_count", vec![Type::Int64], Type::Int32),
-            ("ai", "mlp_layer_size") => ("aero_ai_mlp_layer_size", vec![Type::Int64, Type::Int32], Type::Int32),
-            ("ai", "mlp_weight") => ("aero_ai_mlp_weight", vec![Type::Int64, Type::Int32, Type::Int32, Type::Int32], Type::Float64),
-            ("ai", "mlp_activation") => ("aero_ai_mlp_activation", vec![Type::Int64, Type::Int32, Type::Int32], Type::Float64),
-            ("ai", "draw_brain") => ("aero_ai_draw_brain", vec![Type::Int64, Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::Int32], Type::Void),
-            ("ai", "mlp_predict") => ("aero_ai_mlp_predict", vec![Type::Int64, Type::Array(Box::new(Type::Float64))], Type::Array(Box::new(Type::Float64))),
-            ("ai", "mlp_predict2") => ("aero_ai_mlp_predict2", vec![Type::Int64, Type::Float64, Type::Float64], Type::Float64),
-            ("ai", "mlp_predict_class") => ("aero_ai_mlp_predict_class", vec![Type::Int64, Type::Array(Box::new(Type::Float64))], Type::Int64),
-            ("ai", "mlp_save") => ("aero_ai_mlp_save", vec![Type::Int64, Type::String], Type::Bool),
-            ("ai", "mlp_load") => ("aero_ai_mlp_load", vec![Type::String], Type::Int64),
-            ("ai", "mlp_free") => ("aero_ai_mlp_free", vec![Type::Int64], Type::Void),
-
-            ("ai", "tensor_new") => ("aero_ai_tensor_new", vec![Type::Int32, Type::Int32], Type::Int64),
-            ("ai", "tensor_rand") => ("aero_ai_tensor_rand", vec![Type::Int32, Type::Int32], Type::Int64),
-            ("ai", "tensor_set") => ("aero_ai_tensor_set", vec![Type::Int64, Type::Int32, Type::Int32, Type::Float64], Type::Void),
-            ("ai", "tensor_get") => ("aero_ai_tensor_get", vec![Type::Int64, Type::Int32, Type::Int32], Type::Float64),
-            ("ai", "tensor_matmul") => ("aero_ai_tensor_matmul", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("ai", "tensor_add") => ("aero_ai_tensor_add", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("ai", "tensor_relu") => ("aero_ai_tensor_relu", vec![Type::Int64], Type::Int64),
-            ("ai", "tensor_softmax") => ("aero_ai_tensor_softmax", vec![Type::Int64], Type::Int64),
-            ("ai", "tensor_dot") => ("aero_ai_tensor_dot", vec![Type::Int64, Type::Int64], Type::Float64),
-            ("ai", "tensor_cosine_sim") => ("aero_ai_tensor_cosine_sim", vec![Type::Int64, Type::Int64], Type::Float64),
-            ("ai", "tensor_free") => ("aero_ai_tensor_free", vec![Type::Int64], Type::Void),
-
-            ("ai", "bot_new") => ("aero_ai_bot_new", vec![], Type::Int64),
-            ("ai", "bot_learn") => ("aero_ai_bot_learn", vec![Type::Int64, Type::String, Type::String, Type::String], Type::Void),
-            ("ai", "bot_train") => ("aero_ai_bot_train", vec![Type::Int64], Type::Void),
-            ("ai", "bot_reply") => ("aero_ai_bot_reply", vec![Type::Int64, Type::String], Type::String),
-            ("ai", "bot_confidence") => ("aero_ai_bot_confidence", vec![Type::Int64], Type::Float64),
-            ("ai", "bot_intent") => ("aero_ai_bot_intent", vec![Type::Int64], Type::String),
-            ("ai", "bot_save") => ("aero_ai_bot_save", vec![Type::Int64, Type::String], Type::Bool),
-            ("ai", "bot_load") => ("aero_ai_bot_load", vec![Type::String], Type::Int64),
-            ("ai", "bot_free") => ("aero_ai_bot_free", vec![Type::Int64], Type::Void),
-
-            ("ai", "qlearn_new") => ("aero_ai_qlearn_new", vec![Type::Int32, Type::Int32, Type::Float64, Type::Float64], Type::Int64),
-            ("ai", "qlearn_choose") => ("aero_ai_qlearn_choose", vec![Type::Int64, Type::Int32, Type::Float64], Type::Int32),
-            ("ai", "qlearn_update") => ("aero_ai_qlearn_update", vec![Type::Int64, Type::Int32, Type::Int32, Type::Float64, Type::Int32], Type::Void),
-            ("ai", "qlearn_best") => ("aero_ai_qlearn_best", vec![Type::Int64, Type::Int32], Type::Int32),
-            ("ai", "qlearn_free") => ("aero_ai_qlearn_free", vec![Type::Int64], Type::Void),
-
-            ("ai", "evo_new") => ("aero_ai_evo_new", vec![Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::Int32, Type::Int32], Type::Int64),
-            ("ai", "evo_think") => ("aero_ai_evo_think", vec![Type::Int64, Type::Int32, Type::Float64, Type::Float64, Type::Float64, Type::Float64], Type::Float64),
-            ("ai", "evo_set_fitness") => ("aero_ai_evo_set_fitness", vec![Type::Int64, Type::Int32, Type::Float64], Type::Void),
-            ("ai", "evo_next_gen") => ("aero_ai_evo_next_gen", vec![Type::Int64, Type::Float64, Type::Float64], Type::Int32),
-            ("ai", "evo_neuron_count") => ("aero_ai_evo_neuron_count", vec![Type::Int64], Type::Int32),
-            ("ai", "evo_synapse_count") => ("aero_ai_evo_synapse_count", vec![Type::Int64], Type::Int64),
-            ("ai", "evo_generation") => ("aero_ai_evo_generation", vec![Type::Int64], Type::Int32),
-            ("ai", "evo_best_fitness") => ("aero_ai_evo_best_fitness", vec![Type::Int64], Type::Float64),
-            ("ai", "evo_draw_brain") => ("aero_ai_evo_draw_brain", vec![Type::Int64, Type::Int32, Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::Int32], Type::Void),
-            ("ai", "evo_free") => ("aero_ai_evo_free", vec![Type::Int64], Type::Void),
-
-            ("ai", "llm_new") => ("aero_ai_llm_new", vec![Type::String, Type::String], Type::Int64),
-            ("ai", "llm_set_host") => ("aero_ai_llm_set_host", vec![Type::Int64, Type::String], Type::Void),
-            ("ai", "llm_available") => ("aero_ai_llm_available", vec![Type::String], Type::Bool),
-            ("ai", "llm_chat") => ("aero_ai_llm_chat", vec![Type::Int64, Type::String], Type::String),
-            ("ai", "llm_clear") => ("aero_ai_llm_clear", vec![Type::Int64], Type::Void),
-            ("ai", "llm_free") => ("aero_ai_llm_free", vec![Type::Int64], Type::Void),
-
-            ("ai", "gpt_new") => ("aero_ai_gpt_new", vec![Type::Int32, Type::Int32, Type::Int32, Type::Int32], Type::Int64),
-            ("ai", "gpt_add_pair") => ("aero_ai_gpt_add_pair", vec![Type::Int64, Type::String, Type::String], Type::Void),
-            ("ai", "gpt_load_dataset") => ("aero_ai_gpt_load_dataset", vec![Type::Int64, Type::String], Type::Int64),
-            ("ai", "gpt_build_vocab") => ("aero_ai_gpt_build_vocab", vec![Type::Int64, Type::Int32], Type::Int32),
-            ("ai", "gpt_set_lr") => ("aero_ai_gpt_set_lr", vec![Type::Int64, Type::Float64], Type::Void),
-            ("ai", "gpt_step") => ("aero_ai_gpt_step", vec![Type::Int64, Type::Int32], Type::Float64),
-            ("ai", "gpt_train") => ("aero_ai_gpt_train", vec![Type::Int64, Type::Int32, Type::Int32], Type::Float64),
-            ("ai", "gpt_reply") => ("aero_ai_gpt_reply", vec![Type::Int64, Type::String, Type::Int32, Type::Float64], Type::String),
-            ("ai", "gpt_param_count") => ("aero_ai_gpt_param_count", vec![Type::Int64], Type::Int64),
-            ("ai", "gpt_vocab_size") => ("aero_ai_gpt_vocab_size", vec![Type::Int64], Type::Int32),
-            ("ai", "gpt_corpus_len") => ("aero_ai_gpt_corpus_len", vec![Type::Int64], Type::Int64),
-            ("ai", "gpt_epoch") => ("aero_ai_gpt_epoch", vec![Type::Int64], Type::Int64),
-            ("ai", "gpt_last_loss") => ("aero_ai_gpt_last_loss", vec![Type::Int64], Type::Float64),
-            ("ai", "gpt_save") => ("aero_ai_gpt_save", vec![Type::Int64, Type::String], Type::Bool),
-            ("ai", "gpt_load") => ("aero_ai_gpt_load", vec![Type::String], Type::Int64),
-            ("ai", "gpt_draw_attention") => ("aero_ai_gpt_draw_attention", vec![Type::Int64, Type::Int64, Type::Int32, Type::Int32, Type::Int32, Type::Int32], Type::Void),
-            ("ai", "gpt_free") => ("aero_ai_gpt_free", vec![Type::Int64], Type::Void),
-
-            // Crypto (SHA-256, FNV-1a, Base64, Hex, UUID v4)
-            ("crypto", "sha256") => ("aero_crypto_sha256", vec![Type::String], Type::String),
-            ("crypto", "fnv1a") => ("aero_crypto_fnv1a", vec![Type::String], Type::Int64),
-            ("crypto", "base64_encode") => ("aero_crypto_b64_encode", vec![Type::String], Type::String),
-            ("crypto", "base64_decode") => ("aero_crypto_b64_decode", vec![Type::String], Type::String),
-            ("crypto", "hex_encode") => ("aero_crypto_hex_encode", vec![Type::String], Type::String),
-            ("crypto", "hex_decode") => ("aero_crypto_hex_decode", vec![Type::String], Type::String),
-            ("crypto", "uuid_v4") => ("aero_crypto_uuid_v4", vec![], Type::String),
-
-            // Freestanding Bare-Metal OS Helpers (emitted directly as inline LLVM IR by codegen!)
-            ("cpu", "memcpy64") => ("__aero_os_memcpy64", vec![Type::UInt64, Type::UInt64, Type::UInt64], Type::Void),
-            ("cpu", "memset32") => ("__aero_os_memset32", vec![Type::UInt64, Type::UInt32, Type::UInt64], Type::Void),
-            ("cpu", "exec_code") => ("__aero_os_exec_code", vec![Type::UInt64, Type::UInt64], Type::Int64),
-            ("vga", "clear") => ("__aero_os_vga_clear", vec![Type::UInt8], Type::Void),
-            ("vga", "put_at") => ("__aero_os_vga_put_at", vec![Type::Int32, Type::Int32, Type::Byte, Type::UInt8], Type::Void),
-            ("vga", "print_at") => ("__aero_os_vga_print_at", vec![Type::Int32, Type::Int32, Type::String, Type::UInt8], Type::Void),
-            ("vga", "cursor") => ("__aero_os_vga_cursor", vec![Type::Int32, Type::Int32], Type::Void),
-            ("serial", "init") => ("__aero_os_serial_init", vec![], Type::Void),
-            ("serial", "write_byte") => ("__aero_os_serial_write_byte", vec![Type::UInt8], Type::Void),
-            ("serial", "print") => ("__aero_os_serial_print", vec![Type::String], Type::Void),
-            ("serial", "println") => ("__aero_os_serial_println", vec![Type::String], Type::Void),
-            ("ps2", "has_key") => ("__aero_os_ps2_has_key", vec![], Type::Bool),
-            ("ps2", "read_scancode") => ("__aero_os_ps2_read_scancode", vec![], Type::UInt8),
-
-            // Safe Capability-Based Modding Architecture (`use modding`)
-            ("modding", "expose_int") => ("aero_mod_expose_int", vec![Type::String, Type::Int64, Type::Int64, Type::Int64, Type::Bool], Type::Bool),
-            ("modding", "expose_float") => ("aero_mod_expose_float", vec![Type::String, Type::Float64, Type::Float64, Type::Float64, Type::Bool], Type::Bool),
-            ("modding", "expose_bool") => ("aero_mod_expose_bool", vec![Type::String, Type::Bool, Type::Bool], Type::Bool),
-            ("modding", "expose_str") => ("aero_mod_expose_str", vec![Type::String, Type::String, Type::Bool], Type::Bool),
-            ("modding", "has_state") => ("aero_mod_has_state", vec![Type::String], Type::Bool),
-            ("modding", "get_int") => ("aero_mod_get_int", vec![Type::String], Type::Int64),
-            ("modding", "get_float") => ("aero_mod_get_float", vec![Type::String], Type::Float64),
-            ("modding", "get_bool") => ("aero_mod_get_bool", vec![Type::String], Type::Bool),
-            ("modding", "get_str") => ("aero_mod_get_str", vec![Type::String], Type::String),
-            ("modding", "set_int") => ("aero_mod_set_int", vec![Type::String, Type::Int64], Type::Bool),
-            ("modding", "set_float") => ("aero_mod_set_float", vec![Type::String, Type::Float64], Type::Bool),
-            ("modding", "set_bool") => ("aero_mod_set_bool", vec![Type::String, Type::Bool], Type::Bool),
-            ("modding", "set_str") => ("aero_mod_set_str", vec![Type::String, Type::String], Type::Bool),
-            ("modding", "list_states") => ("aero_mod_list_states", vec![], Type::String),
-            ("modding", "register_mod") => ("aero_mod_register", vec![Type::String, Type::String, Type::String, Type::String, Type::String], Type::Bool),
-            ("modding", "enable_mod") => ("aero_mod_enable", vec![Type::String, Type::Bool], Type::Bool),
-            ("modding", "is_enabled") => ("aero_mod_is_enabled", vec![Type::String], Type::Bool),
-            ("modding", "mod_count") => ("aero_mod_count", vec![], Type::Int64),
-            ("modding", "list_mods") => ("aero_mod_list", vec![], Type::String),
-            ("modding", "require_mod") => ("aero_mod_require", vec![Type::String], Type::Bool),
-            ("modding", "begin_mod") => ("aero_mod_begin", vec![Type::String], Type::Bool),
-            ("modding", "end_mod") => ("aero_mod_end", vec![], Type::Void),
-            ("modding", "active_mod") => ("aero_mod_active", vec![], Type::String),
-            ("modding", "has_permission") => ("aero_mod_has_perm", vec![Type::String, Type::String], Type::Bool),
-            ("modding", "on") => ("aero_mod_on", vec![Type::String, Type::Pointer(Box::new(Type::Void))], Type::Int64),
-            ("modding", "on_notify") => ("aero_mod_on_notify", vec![Type::String, Type::Pointer(Box::new(Type::Void))], Type::Int64),
-            ("modding", "on_filter") => ("aero_mod_on_filter", vec![Type::String, Type::Int32, Type::Pointer(Box::new(Type::Void))], Type::Int64),
-            ("modding", "unhook") => ("aero_mod_unhook", vec![Type::Int64], Type::Bool),
-            ("modding", "emit") => ("aero_mod_emit", vec![Type::String, Type::Int64], Type::Int64),
-            ("modding", "emit_notify") => ("aero_mod_emit_notify", vec![Type::String], Type::Int64),
-            ("modding", "emit_filter") => ("aero_mod_emit_filter", vec![Type::String, Type::Int64], Type::Int64),
-            ("modding", "snapshot_state") => ("aero_mod_snapshot_state", vec![], Type::Int64),
-            ("modding", "rollback_state") => ("aero_mod_rollback_state", vec![Type::Int64], Type::Bool),
-            ("modding", "load_patch_file") => ("aero_mod_load_patch_file", vec![Type::String], Type::Bool),
-            ("modding", "audit_log") => ("aero_mod_audit_log", vec![], Type::String),
-            ("modding", "violation_count") => ("aero_mod_violation_count", vec![], Type::Int64),
-            ("modding", "clear_audit") => ("aero_mod_clear_audit", vec![], Type::Void),
-            ("modding", "reset") => ("aero_mod_reset", vec![], Type::Void),
-
-            // Safe In-Process Sandboxed Memory & Save-File Editor (`use memedit`)
-            ("memedit", "alloc") => ("aero_memedit_alloc", vec![Type::Int64], Type::Int64),
-            ("memedit", "load_file") => ("aero_memedit_load_file", vec![Type::String], Type::Int64),
-            ("memedit", "save_file") => ("aero_memedit_save_file", vec![Type::Int64, Type::String, Type::Bool], Type::Bool),
-            ("memedit", "size") => ("aero_memedit_size", vec![Type::Int64], Type::Int64),
-            ("memedit", "set_readonly") => ("aero_memedit_set_readonly", vec![Type::Int64, Type::Bool], Type::Void),
-            ("memedit", "is_readonly") => ("aero_memedit_is_readonly", vec![Type::Int64], Type::Bool),
-            ("memedit", "sha256") => ("aero_memedit_sha256", vec![Type::Int64], Type::String),
-            ("memedit", "free") => ("aero_memedit_free", vec![Type::Int64], Type::Void),
-            ("memedit", "read_u8") => ("aero_memedit_read_u8", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "read_i32") => ("aero_memedit_read_i32", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "read_i64") => ("aero_memedit_read_i64", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "read_f32") => ("aero_memedit_read_f32", vec![Type::Int64, Type::Int64], Type::Float64),
-            ("memedit", "read_f64") => ("aero_memedit_read_f64", vec![Type::Int64, Type::Int64], Type::Float64),
-            ("memedit", "read_str") => ("aero_memedit_read_str", vec![Type::Int64, Type::Int64, Type::Int64], Type::String),
-            ("memedit", "write_u8") => ("aero_memedit_write_u8", vec![Type::Int64, Type::Int64, Type::Int64], Type::Bool),
-            ("memedit", "write_i32") => ("aero_memedit_write_i32", vec![Type::Int64, Type::Int64, Type::Int64], Type::Bool),
-            ("memedit", "write_i64") => ("aero_memedit_write_i64", vec![Type::Int64, Type::Int64, Type::Int64], Type::Bool),
-            ("memedit", "write_f32") => ("aero_memedit_write_f32", vec![Type::Int64, Type::Int64, Type::Float64], Type::Bool),
-            ("memedit", "write_f64") => ("aero_memedit_write_f64", vec![Type::Int64, Type::Int64, Type::Float64], Type::Bool),
-            ("memedit", "write_str") => ("aero_memedit_write_str", vec![Type::Int64, Type::Int64, Type::String], Type::Bool),
-            ("memedit", "patch_bytes") => ("aero_memedit_patch_bytes", vec![Type::Int64, Type::Int64, Type::String], Type::Bool),
-            ("memedit", "hex_dump") => ("aero_memedit_hex_dump", vec![Type::Int64, Type::Int64, Type::Int64], Type::String),
-            ("memedit", "scan_i32") => ("aero_memedit_scan_i32", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_i64") => ("aero_memedit_scan_i64", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_f32") => ("aero_memedit_scan_f32", vec![Type::Int64, Type::Float64, Type::Float64], Type::Int64),
-            ("memedit", "scan_f64") => ("aero_memedit_scan_f64", vec![Type::Int64, Type::Float64, Type::Float64], Type::Int64),
-            ("memedit", "scan_pattern") => ("aero_memedit_scan_pattern", vec![Type::Int64, Type::String], Type::Int64),
-            ("memedit", "next_scan_i32") => ("aero_memedit_next_scan_i32", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "next_scan_changed") => ("aero_memedit_next_scan_changed", vec![Type::Int64], Type::Int64),
-            ("memedit", "next_scan_unchanged") => ("aero_memedit_next_scan_unchanged", vec![Type::Int64], Type::Int64),
-            ("memedit", "next_scan_increased") => ("aero_memedit_next_scan_increased", vec![Type::Int64], Type::Int64),
-            ("memedit", "next_scan_decreased") => ("aero_memedit_next_scan_decreased", vec![Type::Int64], Type::Int64),
-            ("memedit", "scan_count") => ("aero_memedit_scan_count", vec![Type::Int64], Type::Int64),
-            ("memedit", "scan_get") => ("aero_memedit_scan_get", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_free") => ("aero_memedit_scan_free", vec![Type::Int64], Type::Void),
-            ("memedit", "snapshot") => ("aero_memedit_snapshot", vec![Type::Int64], Type::Int64),
-            ("memedit", "restore") => ("aero_memedit_restore", vec![Type::Int64, Type::Int64], Type::Bool),
-            ("memedit", "diff_count") => ("aero_memedit_diff_count", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "diff_summary") => ("aero_memedit_diff_summary", vec![Type::Int64, Type::Int64], Type::String),
-            ("memedit", "undo") => ("aero_memedit_undo", vec![Type::Int64], Type::Bool),
-            ("memedit", "undo_depth") => ("aero_memedit_undo_depth", vec![Type::Int64], Type::Int64),
-            ("memedit", "snapshot_free") => ("aero_memedit_snapshot_free", vec![Type::Int64], Type::Void),
-            ("memedit", "read_i16") => ("aero_memedit_read_i16", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "write_i16") => ("aero_memedit_write_i16", vec![Type::Int64, Type::Int64, Type::Int64], Type::Bool),
-            ("memedit", "read_u32") => ("aero_memedit_read_u32", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "write_u32") => ("aero_memedit_write_u32", vec![Type::Int64, Type::Int64, Type::Int64], Type::Bool),
-            ("memedit", "scan_unknown_init") => ("aero_memedit_scan_unknown_init", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_u8") => ("aero_memedit_scan_u8", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_i16") => ("aero_memedit_scan_i16", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_str") => ("aero_memedit_scan_str", vec![Type::Int64, Type::String], Type::Int64),
-            ("memedit", "scan_utf16") => ("aero_memedit_scan_utf16", vec![Type::Int64, Type::String], Type::Int64),
-            ("memedit", "scan_i32_parallel") => ("aero_memedit_scan_i32_parallel", vec![Type::Int64, Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_pattern_parallel") => ("aero_memedit_scan_pattern_parallel", vec![Type::Int64, Type::String, Type::Int64], Type::Int64),
-            ("memedit", "next_scan_f32") => ("aero_memedit_next_scan_f32", vec![Type::Int64, Type::Float64, Type::Float64], Type::Int64),
-            ("memedit", "next_scan_f64") => ("aero_memedit_next_scan_f64", vec![Type::Int64, Type::Float64, Type::Float64], Type::Int64),
-            ("memedit", "scan_pointer") => ("aero_memedit_scan_pointer", vec![Type::Int64, Type::Int64, Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "resolve_chain") => ("aero_memedit_resolve_chain", vec![Type::Int64, Type::Int64, Type::String, Type::Int64], Type::Int64),
-            ("memedit", "to_hex") => ("aero_memedit_to_hex", vec![Type::Int64], Type::String),
-            ("memedit", "parse_hex") => ("aero_memedit_parse_hex", vec![Type::String], Type::Int64),
-            ("memedit", "eval_formula") => ("aero_memedit_eval_formula", vec![Type::String, Type::Float64], Type::Float64),
-            ("memedit", "eval_condition") => ("aero_memedit_eval_condition", vec![Type::String, Type::Float64], Type::Bool),
-            ("memedit", "read_u16") => ("aero_memedit_read_u16", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "write_u16") => ("aero_memedit_write_u16", vec![Type::Int64, Type::Int64, Type::Int64], Type::Bool),
-            ("memedit", "read_utf16") => ("aero_memedit_read_utf16", vec![Type::Int64, Type::Int64, Type::Int64], Type::String),
-            ("memedit", "write_utf16") => ("aero_memedit_write_utf16", vec![Type::Int64, Type::Int64, Type::String], Type::Bool),
-            ("memedit", "scan_u16") => ("aero_memedit_scan_u16", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_i64_parallel") => ("aero_memedit_scan_i64_parallel", vec![Type::Int64, Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_all_values") => ("aero_memedit_scan_all_values", vec![Type::Int64, Type::String], Type::Int64),
-            ("memedit", "next_scan_u8") => ("aero_memedit_next_scan_u8", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "next_scan_i16") => ("aero_memedit_next_scan_i16", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "next_scan_u16") => ("aero_memedit_next_scan_u16", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "next_scan_i64") => ("aero_memedit_next_scan_i64", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("memedit", "scan_get_type") => ("aero_memedit_scan_get_type", vec![Type::Int64, Type::Int64], Type::String),
-            ("memedit", "scan_format_row") => ("aero_memedit_scan_format_row", vec![Type::Int64, Type::Int64], Type::String),
-            ("memedit", "scan_typed") => ("aero_memedit_scan_typed", vec![Type::Int64, Type::String, Type::String], Type::Int64),
-            ("memedit", "next_scan_typed") => ("aero_memedit_next_scan_typed", vec![Type::Int64, Type::String, Type::String], Type::Int64),
-            ("memedit", "read_typed") => ("aero_memedit_read_typed", vec![Type::Int64, Type::Int64, Type::String], Type::String),
-            ("memedit", "write_typed") => ("aero_memedit_write_typed", vec![Type::Int64, Type::Int64, Type::String, Type::String], Type::Bool),
-            ("memedit", "apply_all") => ("aero_memedit_apply_all", vec![Type::Int64, Type::Int64, Type::String, Type::String], Type::Int64),
-            ("memedit", "freeze_add") => ("aero_memedit_freeze_add", vec![Type::Int64, Type::Int64, Type::String, Type::String, Type::String], Type::Int64),
-            ("memedit", "freeze_remove") => ("aero_memedit_freeze_remove", vec![Type::Int64], Type::Bool),
-            ("memedit", "freeze_set_enabled") => ("aero_memedit_freeze_set_enabled", vec![Type::Int64, Type::Bool], Type::Bool),
-            ("memedit", "freeze_tick") => ("aero_memedit_freeze_tick", vec![], Type::Int64),
-            ("memedit", "freeze_count") => ("aero_memedit_freeze_count", vec![], Type::Int64),
-            ("memedit", "freeze_list") => ("aero_memedit_freeze_list", vec![], Type::String),
-            ("memedit", "freeze_clear") => ("aero_memedit_freeze_clear", vec![], Type::Void),
-            ("memedit", "watch_add") => ("aero_memedit_watch_add", vec![Type::Int64, Type::Int64, Type::Int64, Type::String], Type::Int64),
-            ("memedit", "watch_remove") => ("aero_memedit_watch_remove", vec![Type::Int64], Type::Bool),
-            ("memedit", "watch_set_tag") => ("aero_memedit_watch_set_tag", vec![Type::String], Type::Void),
-            ("memedit", "watch_clear_tag") => ("aero_memedit_watch_clear_tag", vec![], Type::Void),
-            ("memedit", "watch_hit_count") => ("aero_memedit_watch_hit_count", vec![Type::Int64], Type::Int64),
-            ("memedit", "watch_summary") => ("aero_memedit_watch_summary", vec![Type::Int64], Type::String),
-            ("memedit", "watch_log") => ("aero_memedit_watch_log", vec![Type::Int64], Type::String),
-            ("memedit", "watch_reset") => ("aero_memedit_watch_reset", vec![Type::Int64], Type::Void),
-            ("memedit", "watch_list") => ("aero_memedit_watch_list", vec![], Type::String),
-            ("memedit", "watch_clear") => ("aero_memedit_watch_clear", vec![], Type::Void),
-
-            // Static PE32/PE32+ Binary Analyzer (`use pe`)
-            ("pe", "open") => ("aero_pe_open", vec![Type::String], Type::Int64),
-            ("pe", "is_valid") => ("aero_pe_is_valid", vec![Type::Int64], Type::Bool),
-            ("pe", "is_64") => ("aero_pe_is_64", vec![Type::Int64], Type::Bool),
-            ("pe", "machine") => ("aero_pe_machine", vec![Type::Int64], Type::Int64),
-            ("pe", "subsystem") => ("aero_pe_subsystem", vec![Type::Int64], Type::Int64),
-            ("pe", "entry_rva") => ("aero_pe_entry_rva", vec![Type::Int64], Type::Int64),
-            ("pe", "image_base") => ("aero_pe_image_base", vec![Type::Int64], Type::Int64),
-            ("pe", "section_count") => ("aero_pe_section_count", vec![Type::Int64], Type::Int64),
-            ("pe", "section_name") => ("aero_pe_section_name", vec![Type::Int64, Type::Int64], Type::String),
-            ("pe", "section_va") => ("aero_pe_section_va", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("pe", "section_size") => ("aero_pe_section_size", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("pe", "import_count") => ("aero_pe_import_count", vec![Type::Int64], Type::Int64),
-            ("pe", "import_dll") => ("aero_pe_import_dll", vec![Type::Int64, Type::Int64], Type::String),
-            ("pe", "import_func") => ("aero_pe_import_func", vec![Type::Int64, Type::Int64], Type::String),
-            ("pe", "export_count") => ("aero_pe_export_count", vec![Type::Int64], Type::Int64),
-            ("pe", "export_name") => ("aero_pe_export_name", vec![Type::Int64, Type::Int64], Type::String),
-            ("pe", "export_rva") => ("aero_pe_export_rva", vec![Type::Int64, Type::Int64], Type::Int64),
-            ("pe", "branch_calls") => ("aero_pe_branch_calls", vec![Type::Int64], Type::Int64),
-            ("pe", "branch_jmps") => ("aero_pe_branch_jmps", vec![Type::Int64], Type::Int64),
-            ("pe", "summary") => ("aero_pe_summary", vec![Type::Int64], Type::String),
-            ("pe", "close") => ("aero_pe_close", vec![Type::Int64], Type::Void),
-            _ => {
-                return Err(AeroError::new(
-                    "E403",
-                    ErrorCategory::Codegen,
-                    span.clone(),
-                    format!("Standard library function '{}.{}' is not implemented in runtime.", ns, func),
-                    "Check AERO_FEATURE_STATUS.md for currently implemented runtime functions.",
-                ));
-            }
-        };
+        let sig = aero_types::stdlib::lookup_std_fn(ns, func).ok_or_else(|| {
+            AeroError::new(
+                "E403",
+                ErrorCategory::Codegen,
+                span.clone(),
+                format!("Standard library function '{}.{}' is not implemented in runtime.", ns, func),
+                "Check AERO_FEATURE_STATUS.md for currently implemented runtime functions.",
+            )
+        })?;
+        let (callee, param_tys, ret_ty) = (sig.callee, sig.params, sig.ret);
 
         self.register_extern(callee, param_tys.clone(), ret_ty.clone());
         let mut final_args = Vec::with_capacity(param_tys.len());
@@ -2952,6 +2505,39 @@ impl IrLowerer {
     fn to_bool(&self, reg: VReg, ty: &Type, fb: &mut FnBuilder) -> VReg {
         if *ty == Type::Bool {
             return reg;
+        }
+        if let Type::Optional(inner) = ty {
+            let hv = fb.fresh_vreg();
+            fb.emit(IrInst::OptionalHasValue { dst: hv, opt_ptr: reg, inner_ty: (**inner).clone() });
+            return hv;
+        }
+        if ty.is_float() {
+            let z = fb.fresh_vreg();
+            fb.emit(IrInst::ConstFloat { dst: z, ty: ty.clone(), value: 0.0 });
+            let dst = fb.fresh_vreg();
+            fb.emit(IrInst::BinOp {
+                dst,
+                op: IrBinOp::Neq,
+                lhs: reg,
+                rhs: z,
+                ty: Type::Bool,
+                cmp_operand_ty: ty.clone(),
+            });
+            return dst;
+        }
+        if ty.llvm_type() == "ptr" {
+            let np = fb.fresh_vreg();
+            fb.emit(IrInst::ConstNull { dst: np });
+            let dst = fb.fresh_vreg();
+            fb.emit(IrInst::BinOp {
+                dst,
+                op: IrBinOp::Neq,
+                lhs: reg,
+                rhs: np,
+                ty: Type::Bool,
+                cmp_operand_ty: ty.clone(),
+            });
+            return dst;
         }
         let z = fb.fresh_vreg();
         fb.emit(IrInst::ConstInt { dst: z, ty: ty.clone(), value: 0 });
@@ -3223,6 +2809,10 @@ impl IrLowerer {
         aliases: &HashMap<String, String>,
         fb: &mut FnBuilder,
     ) -> Result<(), AeroError> {
+        if fb.in_defer {
+            return Ok(());
+        }
+        fb.in_defer = true;
         let deferred = fb.defer_stack.clone();
         for body in deferred.iter().rev() {
             fb.scopes.push(HashMap::new());
@@ -3231,6 +2821,7 @@ impl IrLowerer {
             }
             fb.scopes.pop();
         }
+        fb.in_defer = false;
         Ok(())
     }
 
@@ -3368,20 +2959,28 @@ impl IrLowerer {
     fn compute_type_size(&self, ty: &Type) -> usize {
         match ty {
             Type::Void => 0,
-            Type::Bool | Type::Int8 | Type::UInt8 | Type::Char | Type::Byte => 1,
+            Type::Bool | Type::Int8 | Type::UInt8 | Type::Byte => 1,
             Type::Int16 | Type::UInt16 => 2,
-            Type::Int32 | Type::UInt32 | Type::Float32 | Type::Enum(_) => 4,
-            Type::Int64 | Type::UInt64 | Type::Float64 | Type::String | Type::Pointer(_) | Type::Reference(_) | Type::Function { .. } | Type::Array(_) => 8,
-            Type::Optional(inner) => 1 + self.compute_type_size(inner),
+            Type::Int32 | Type::UInt32 | Type::Float32 | Type::Char | Type::Enum(_) => 4,
+            Type::Int | Type::Int64 | Type::UInt64 | Type::Float64 | Type::String | Type::Pointer(_) | Type::Reference(_) | Type::Function { .. } | Type::Array(_) => 8,
+            Type::Optional(inner) => {
+                let inner_sz = self.compute_type_size(inner).max(1);
+                let align = inner_sz.min(8);
+                let payload_off = (1 + align - 1) & !(align - 1);
+                (payload_off + inner_sz + align - 1) & !(align - 1)
+            }
             Type::Struct(sname) => {
                 if let Some(sdef) = self.structs.get(sname) {
+                    let field_sz = |ft: &Type| -> usize {
+                        if matches!(ft, Type::Struct(_) | Type::Optional(_)) { 8 } else { self.compute_type_size(ft) }
+                    };
                     if sdef.is_packed {
-                        sdef.fields.iter().map(|(_, ft)| self.compute_type_size(ft)).sum()
+                        sdef.fields.iter().map(|(_, ft)| field_sz(ft)).sum()
                     } else {
                         let mut offset = 0usize;
                         let mut max_align = 1usize;
                         for (_, ft) in &sdef.fields {
-                            let sz = self.compute_type_size(ft).max(1);
+                            let sz = field_sz(ft).max(1);
                             let align = sz.min(8);
                             max_align = max_align.max(align);
                             offset = (offset + align - 1) & !(align - 1);

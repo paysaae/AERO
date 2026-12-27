@@ -318,7 +318,7 @@ function main() {
                 set init_ms = (time.perf_ns() - t_init) as float64 / 1000000.0
                 evo_neurons = ai.evo_neuron_count(evo)
                 evo_synapses = ai.evo_synapse_count(evo)
-                print($"[500K BRAIN READY] {evo_neurons} gercek noron | {evo_synapses} sinaps | {EVO_POP} ajan | {init_ms} ms!")
+                print(!"[500K BRAIN READY] {evo_neurons} gercek noron | {evo_synapses} sinaps | {EVO_POP} ajan | {init_ms} ms!")
 
                 best_score = 0
                 lead_idx = 0
@@ -478,7 +478,7 @@ function main() {
                 }
                 if alive == 0 {
                     set g = ai.evo_next_gen(evo, 0.06, 0.70)
-                    print($"[DINO 500K GEN {g}] En iyi gecilen={best_score}")
+                    print(!"[DINO 500K GEN {g}] En iyi gecilen={best_score}")
                     for i in 0..EVO_POP {
                         ag_y[i] = 0.0; ag_vy[i] = 0.0; ag_alive[i] = 1
                         ag_fit[i] = 0.0; ag_score[i] = 0; ag_pen[i] = 0
@@ -489,7 +489,7 @@ function main() {
 
             graphics.clear(win, "#060A14")
             graphics.fill_rect(win, 0, 0, WIN_W, 6, "#10B981")
-            graphics.draw_text(win, 18, 16, $"DINO AI [500.000 NORON]  GEN {ai.evo_generation(evo)}", "#10B981")
+            graphics.draw_text(win, 18, 16, !"DINO AI [500.000 NORON]  GEN {ai.evo_generation(evo)}", "#10B981")
             if turbo {
                 graphics.draw_text(win, 580, 16, "TURBO 3X [T:1X]", "#FACC15")
             } else {
@@ -497,14 +497,14 @@ function main() {
             }
 
             graphics.draw_rect(win, 16, 52, WIN_W - 32, 246, "#1E293B")
-            graphics.draw_text(win, 28, 62, $"BRAIN: {evo_neurons} NEURONS / {evo_synapses} SYNAPSES", "#94A3B8")
+            graphics.draw_text(win, 28, 62, !"BRAIN: {evo_neurons} NEURONS / {evo_synapses} SYNAPSES", "#94A3B8")
             graphics.draw_text(win, 792, 62, "500K CORTEX MAP", "#22D3EE")
             ai.evo_draw_brain(evo, lead_idx, win, 22, 84, WIN_W - 44, 204)
 
             set alive_n: int64 = 0
             for i in 0..EVO_POP { if ag_alive[i] == 1 { alive_n += 1 } }
-            graphics.draw_text(win, 20, 310, $"ALIVE {alive_n}/{EVO_POP}  GECILEN {best_score}", "#E2E8F0")
-            graphics.draw_text(win, 410, 310, $"15S ENGEL: {d_timer as int32}S", "#FACC15")
+            graphics.draw_text(win, 20, 310, !"ALIVE {alive_n}/{EVO_POP}  GECILEN {best_score}", "#E2E8F0")
+            graphics.draw_text(win, 410, 310, !"15S ENGEL: {d_timer as int32}S", "#FACC15")
             if last_out > 0.5 {
                 graphics.draw_text(win, 770, 310, "KARAR: ZIPLA!", "#22C55E")
             } else {
@@ -647,7 +647,7 @@ function main() {
 
                 if alive == 0 {
                     set g = ai.evo_next_gen(evo, 0.07, 0.65)
-                    print($"[FLAPPY 500K GEN {g}] En fazla gecilen boru={best_score}")
+                    print(!"[FLAPPY 500K GEN {g}] En fazla gecilen boru={best_score}")
                     for i in 0..EVO_POP {
                         ag_y[i] = 465.0; ag_vy[i] = 0.0; ag_alive[i] = 1
                         ag_fit[i] = 0.0; ag_score[i] = 0
@@ -660,7 +660,7 @@ function main() {
 
             graphics.clear(win, "#060A14")
             graphics.fill_rect(win, 0, 0, WIN_W, 6, "#38BDF8")
-            graphics.draw_text(win, 18, 16, $"FLAPPY BIRD AI [500.000 NORON]  GEN {ai.evo_generation(evo)}", "#38BDF8")
+            graphics.draw_text(win, 18, 16, !"FLAPPY BIRD AI [500.000 NORON]  GEN {ai.evo_generation(evo)}", "#38BDF8")
             if turbo {
                 graphics.draw_text(win, 610, 16, "TURBO 2X [T:1X]", "#FACC15")
             } else {
@@ -668,13 +668,13 @@ function main() {
             }
 
             graphics.draw_rect(win, 16, 52, WIN_W - 32, 246, "#1E293B")
-            graphics.draw_text(win, 28, 62, $"BRAIN: {evo_neurons} NEURONS / {evo_synapses} SYNAPSES", "#94A3B8")
+            graphics.draw_text(win, 28, 62, !"BRAIN: {evo_neurons} NEURONS / {evo_synapses} SYNAPSES", "#94A3B8")
             graphics.draw_text(win, 792, 62, "500K CORTEX MAP", "#22D3EE")
             ai.evo_draw_brain(evo, lead_idx, win, 22, 84, WIN_W - 44, 204)
 
             set alive_f: int64 = 0
             for i in 0..EVO_POP { if ag_alive[i] == 1 { alive_f += 1 } }
-            graphics.draw_text(win, 20, 310, $"ALIVE {alive_f}/{EVO_POP}  BORU SKOR: {best_score}", "#E2E8F0")
+            graphics.draw_text(win, 20, 310, !"ALIVE {alive_f}/{EVO_POP}  BORU SKOR: {best_score}", "#E2E8F0")
             if last_out > 0.5 {
                 graphics.draw_text(win, 760, 310, "KARAR: KANAT CIRP!", "#FACC15")
             } else {
@@ -782,7 +782,7 @@ function main() {
 
             graphics.clear(win, "#080614")
             graphics.fill_rect(win, 0, 0, WIN_W, 6, "#A855F7")
-            graphics.draw_text(win, 20, 16, $"RENKLI HARITA EGITIMI   EPOCH {c_epoch}", "#C084FC")
+            graphics.draw_text(win, 20, 16, !"RENKLI HARITA EGITIMI   EPOCH {c_epoch}", "#C084FC")
             graphics.draw_rect(win, 18, 62, 570, 560, "#4C1D95")
             ai.draw_brain(c_net, win, 28, 84, 550, 510)
 
@@ -814,8 +814,8 @@ function main() {
                 else { graphics.draw_circle(win, px, py, 6, "#2563EB") }
             }
 
-            graphics.draw_text(win, CMAP_X, 434, $"TAHMIN: {(pred_live * 100.0) as int32}%", "#22D3EE")
-            graphics.draw_text(win, CMAP_X, 466, $"VERI SAYISI: {c_px.len()}", "#E2E8F0")
+            graphics.draw_text(win, CMAP_X, 434, !"TAHMIN: {(pred_live * 100.0) as int32}%", "#22D3EE")
+            graphics.draw_text(win, CMAP_X, 466, !"VERI SAYISI: {c_px.len()}", "#E2E8F0")
             graphics.draw_text(win, CMAP_X, 498, "[S] KAYDET   [R] SIFIRLA", "#FACC15")
             if c_saved_msg > 0 {
                 graphics.draw_text(win, CMAP_X, 534, "KAYDEDILDI: renk_ai.aeromodel", "#22C55E")
@@ -839,7 +839,7 @@ function main() {
                     if msg.len() > 0 {
                         chat_u3 = chat_u2; chat_a3 = chat_a2
                         chat_u2 = chat_u1; chat_a2 = chat_a1
-                        chat_u1 = $"SEN: {msg}"
+                        chat_u1 = !"SEN: {msg}"
 
                         if msg == "/temizle" and llm_ready {
                             ai.llm_clear(llm)
@@ -853,7 +853,7 @@ function main() {
                             if q_part.len() > 0 and a_part.len() > 0 {
                                 ai.bot_learn(bot, "ozel", q_part, a_part)
                                 ai.bot_train(bot)
-                                chat_a1 = $"AI: OGRENDIM! '{q_part}' -> '{a_part}'"
+                                chat_a1 = !"AI: OGRENDIM! '{q_part}' -> '{a_part}'"
                                 chat_intent = "yeni_bilgi"
                                 chat_conf = 100
                             } else {
@@ -865,16 +865,16 @@ function main() {
                             graphics.draw_text(win, 42, 534, "RTX 5060 (qwen3:8b) DUSUNUYOR...", "#22D3EE")
                             graphics.present(win)
                             set ans = ai.llm_chat(llm, msg)
-                            print($"SEN: {msg}")
-                            print($"AERO AI (qwen3:8b): {ans}")
+                            print(!"SEN: {msg}")
+                            print(!"AERO AI (qwen3:8b): {ans}")
                             chat_intent = "qwen3:8b (RTX 5060)"
                             chat_conf = 100
-                            chat_a1 = $"AI: {ans}"
+                            chat_a1 = !"AI: {ans}"
                         } else {
                             set ans = ai.bot_reply(bot, msg)
                             chat_intent = ai.bot_intent(bot)
                             chat_conf = (ai.bot_confidence(bot) * 100.0) as int32
-                            chat_a1 = $"AI: {ans}"
+                            chat_a1 = !"AI: {ans}"
                         }
                     }
                     chat_input = ""
@@ -903,14 +903,14 @@ function main() {
             }
             graphics.draw_text(win, 42, 310, chat_u1, "#38BDF8")
             graphics.draw_text(win, 42, 348, chat_a1, "#22C55E")
-            graphics.draw_text(win, 42, 438, $"KONU: {chat_intent}  |  GUVEN: {chat_conf}%", "#F59E0B")
+            graphics.draw_text(win, 42, 438, !"KONU: {chat_intent}  |  GUVEN: {chat_conf}%", "#F59E0B")
 
             // Live Input Typing Box
             graphics.fill_rect(win, 24, 510, WIN_W - 48, 64, "#0B0F1A")
             graphics.draw_rect(win, 24, 510, WIN_W - 48, 64, "#F59E0B")
             set cursor = ""
             if ((frame / 20) % 2) == 0 { cursor = "|" }
-            graphics.draw_text(win, 42, 534, $"> {chat_input}{cursor}", "#FFFFFF")
+            graphics.draw_text(win, 42, 534, !"> {chat_input}{cursor}", "#FFFFFF")
             graphics.draw_text(win, 26, 594, "KLAVYEYLE YAZ + ENTER | OGRETMEK ICIN: ogret: soru = cevap | [ESC] MENU", "#94A3B8")
 
             set back_hov = draw_back_button(win, mx, my)

@@ -43,7 +43,7 @@ function Ball.draw(self, win: int64) {
 function draw_hud(win: int64, title: string = "AERO LIVE SCREEN ENGINE", frame: int64 = 0) {
     graphics.draw_rect(win, 12, 50, WIDTH - 24, HEIGHT - 62, "#334155")
     graphics.draw_text(win, 18, 16, title, "#38BDF8")
-    graphics.draw_text(win, 460, 16, $"FRAME {frame}", "#94A3B8")
+    graphics.draw_text(win, 460, 16, !"FRAME {frame}", "#94A3B8")
 }
 
 function main() {
@@ -79,5 +79,5 @@ function main() {
     }
 
     graphics.close(win)
-    print($"Live screen test finished cleanly after {frame} frames.")
+    print(!"Live screen test finished cleanly after {frame} frames.")
 }

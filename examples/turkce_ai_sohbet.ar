@@ -20,7 +20,7 @@ function main() {
 
     set chat = ai.llm_new(model, SYSTEM_PROMPT)
     print("============================================================")
-    print($"  AERO GERCEK TURKCE AI ASISTAN  [Model: {model} / RTX 5060]")
+    print(!"  AERO GERCEK TURKCE AI ASISTAN  [Model: {model} / RTX 5060]")
     print("  Komutlar: /temizle  |  /model nova  |  /model qwen3:8b  |  cikis")
     print("============================================================")
 
@@ -43,12 +43,12 @@ function main() {
             ai.llm_free(chat)
             model = new_model
             chat = ai.llm_new(model, SYSTEM_PROMPT)
-            print($"[Aktif model degisti: {model}]")
+            print(!"[Aktif model degisti: {model}]")
             continue
         }
 
         set reply = ai.llm_chat(chat, msg)
-        print($"\nAERO AI: {reply}")
+        print(!"\nAERO AI: {reply}")
     }
 
     ai.llm_free(chat)

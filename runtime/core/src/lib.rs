@@ -92,6 +92,7 @@ pub struct AeroArray {
     pub data: *mut u8,
     pub len: i64,
     pub cap: i64,
+    pub elem_size: usize,
 }
 
 #[no_mangle]
@@ -99,36 +100,73 @@ pub unsafe extern "C" fn aero_arr_new(elem_size: i64, initial_len: i64) -> *mut 
     let es = elem_size.max(1) as usize;
     let len = initial_len.max(0) as usize;
     let cap = len.max(8);
-    let total = cap * es;
-    let layout = std::alloc::Layout::from_size_align(total, 8).unwrap();
+    let Some(total) = cap.checked_mul(es) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(layout) = std::alloc::Layout::from_size_align(total, 8) else {
+        return std::ptr::null_mut();
+    };
     let data = std::alloc::alloc_zeroed(layout);
+    if data.is_null() {
+        return std::ptr::null_mut();
+    }
     Box::into_raw(Box::new(AeroArray {
         data,
         len: len as i64,
         cap: cap as i64,
+        elem_size: es,
     }))
 }
 
-unsafe fn aero_arr_grow(arr: *mut AeroArray, elem_size: usize) {
+#[no_mangle]
+pub unsafe extern "C" fn aero_arr_free(arr: *mut AeroArray) {
     if arr.is_null() {
         return;
     }
+    let boxed = Box::from_raw(arr);
+    if !boxed.data.is_null() && boxed.cap > 0 && boxed.elem_size > 0 {
+        if let Some(total) = (boxed.cap as usize).checked_mul(boxed.elem_size) {
+            if let Ok(layout) = std::alloc::Layout::from_size_align(total, 8) {
+                std::alloc::dealloc(boxed.data, layout);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aero_str_free(s: *mut c_char) {
+    if !s.is_null() {
+        let _ = CString::from_raw(s);
+    }
+}
+
+unsafe fn aero_arr_grow(arr: *mut AeroArray, fallback_elem_size: usize) -> bool {
+    if arr.is_null() {
+        return false;
+    }
     let a = &mut *arr;
+    let es = if a.elem_size > 0 { a.elem_size } else { fallback_elem_size };
     let old_cap = a.cap.max(1) as usize;
-    let new_cap = old_cap * 2;
-    let old_layout = std::alloc::Layout::from_size_align(old_cap * elem_size, 8).unwrap();
-    let new_data = std::alloc::realloc(a.data, old_layout, new_cap * elem_size);
+    let Some(new_cap) = old_cap.checked_mul(2) else { return false; };
+    let Some(old_bytes) = old_cap.checked_mul(es) else { return false; };
+    let Some(new_bytes) = new_cap.checked_mul(es) else { return false; };
+    let Ok(old_layout) = std::alloc::Layout::from_size_align(old_bytes, 8) else { return false; };
+    let new_data = std::alloc::realloc(a.data, old_layout, new_bytes);
+    if new_data.is_null() {
+        return false;
+    }
     a.data = new_data;
     a.cap = new_cap as i64;
+    true
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_arr_push_i64(arr: *mut AeroArray, val: i64) {
-    if arr.is_null() {
+    if arr.is_null() || (*arr).len < 0 || (*arr).data.is_null() {
         return;
     }
-    if (*arr).len >= (*arr).cap {
-        aero_arr_grow(arr, 8);
+    if (*arr).len >= (*arr).cap && !aero_arr_grow(arr, 8) {
+        return;
     }
     let idx = (*arr).len as usize;
     *((*arr).data as *mut i64).add(idx) = val;
@@ -137,11 +175,11 @@ pub unsafe extern "C" fn aero_arr_push_i64(arr: *mut AeroArray, val: i64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_arr_push_i32(arr: *mut AeroArray, val: i32) {
-    if arr.is_null() {
+    if arr.is_null() || (*arr).len < 0 || (*arr).data.is_null() {
         return;
     }
-    if (*arr).len >= (*arr).cap {
-        aero_arr_grow(arr, 4);
+    if (*arr).len >= (*arr).cap && !aero_arr_grow(arr, 4) {
+        return;
     }
     let idx = (*arr).len as usize;
     *((*arr).data as *mut i32).add(idx) = val;
@@ -150,11 +188,11 @@ pub unsafe extern "C" fn aero_arr_push_i32(arr: *mut AeroArray, val: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_arr_push_f64(arr: *mut AeroArray, val: f64) {
-    if arr.is_null() {
+    if arr.is_null() || (*arr).len < 0 || (*arr).data.is_null() {
         return;
     }
-    if (*arr).len >= (*arr).cap {
-        aero_arr_grow(arr, 8);
+    if (*arr).len >= (*arr).cap && !aero_arr_grow(arr, 8) {
+        return;
     }
     let idx = (*arr).len as usize;
     *((*arr).data as *mut f64).add(idx) = val;
@@ -163,11 +201,11 @@ pub unsafe extern "C" fn aero_arr_push_f64(arr: *mut AeroArray, val: f64) {
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_arr_push_ptr(arr: *mut AeroArray, val: *const c_void) {
-    if arr.is_null() {
+    if arr.is_null() || (*arr).len < 0 || (*arr).data.is_null() {
         return;
     }
-    if (*arr).len >= (*arr).cap {
-        aero_arr_grow(arr, 8);
+    if (*arr).len >= (*arr).cap && !aero_arr_grow(arr, 8) {
+        return;
     }
     let idx = (*arr).len as usize;
     *((*arr).data as *mut *const c_void).add(idx) = val;
@@ -367,8 +405,12 @@ pub(crate) fn alloc_cstr(s: &str) -> *mut c_char {
 #[no_mangle] pub extern "C" fn aero_math_max(a: f64, b: f64) -> f64 { a.max(b) }
 #[no_mangle] pub extern "C" fn aero_math_log(x: f64) -> f64 { x.ln() }
 #[no_mangle] pub extern "C" fn aero_math_exp(x: f64) -> f64 { x.exp() }
-#[no_mangle] pub extern "C" fn aero_math_clamp(x: f64, lo: f64, hi: f64) -> f64 { x.clamp(lo, hi) }
-#[no_mangle] pub extern "C" fn aero_math_abs_i64(x: i64) -> i64 { x.abs() }
+#[no_mangle] pub extern "C" fn aero_math_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x.is_nan() || lo.is_nan() || hi.is_nan() { return x; }
+    let (mn, mx) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    x.clamp(mn, mx)
+}
+#[no_mangle] pub extern "C" fn aero_math_abs_i64(x: i64) -> i64 { x.wrapping_abs() }
 #[no_mangle] pub extern "C" fn aero_math_min_i64(a: i64, b: i64) -> i64 { a.min(b) }
 #[no_mangle] pub extern "C" fn aero_math_max_i64(a: i64, b: i64) -> i64 { a.max(b) }
 #[no_mangle] pub extern "C" fn aero_math_pow_i64(base: i64, exp: i64) -> i64 {
@@ -386,15 +428,16 @@ pub(crate) fn alloc_cstr(s: &str) -> *mut c_char {
 #[no_mangle] pub extern "C" fn aero_math_round(x: f64) -> f64 { x.round() }
 #[no_mangle] pub extern "C" fn aero_math_lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
 #[no_mangle] pub extern "C" fn aero_math_sign(x: f64) -> f64 { if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
-#[no_mangle] pub extern "C" fn aero_math_gcd(mut a: i64, mut b: i64) -> i64 {
-    a = a.abs(); b = b.abs();
-    while b != 0 { let t = a % b; a = b; b = t; }
-    a
+#[no_mangle] pub extern "C" fn aero_math_gcd(a: i64, b: i64) -> i64 {
+    let mut ua = a.unsigned_abs();
+    let mut ub = b.unsigned_abs();
+    while ub != 0 { let t = ua % ub; ua = ub; ub = t; }
+    ua as i64
 }
 #[no_mangle] pub extern "C" fn aero_math_lcm(a: i64, b: i64) -> i64 {
     if a == 0 || b == 0 { return 0; }
-    let g = aero_math_gcd(a, b);
-    (a / g).wrapping_mul(b).abs()
+    let g = aero_math_gcd(a, b).unsigned_abs().max(1);
+    (a.unsigned_abs() / g).wrapping_mul(b.unsigned_abs()) as i64
 }
 #[no_mangle] pub extern "C" fn aero_math_pi() -> f64 { std::f64::consts::PI }
 #[no_mangle] pub extern "C" fn aero_math_e() -> f64 { std::f64::consts::E }
@@ -421,20 +464,28 @@ pub extern "C" fn aero_time_sleep_ms(ms: i64) {
 static RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 fn next_u64() -> u64 {
-    let mut x = RNG_STATE.load(Ordering::Relaxed);
-    if x == 0 { x = 0x9E37_79B9_7F4A_7C15; }
+    let prev = RNG_STATE
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            let mut x = if cur == 0 { 0x9E37_79B9_7F4A_7C15 } else { cur };
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            Some(x)
+        })
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mut x = if prev == 0 { 0x9E37_79B9_7F4A_7C15 } else { prev };
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
-    RNG_STATE.store(x, Ordering::Relaxed);
     x.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
-#[no_mangle] pub extern "C" fn aero_rand_seed(seed: i64) { RNG_STATE.store(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed as u64 }, Ordering::Relaxed); }
+#[no_mangle] pub extern "C" fn aero_rand_seed(seed: i64) { RNG_STATE.store(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed as u64 }, Ordering::SeqCst); }
 #[no_mangle] pub extern "C" fn aero_rand_i64() -> i64 { (next_u64() & 0x7FFF_FFFF_FFFF_FFFF) as i64 }
 #[no_mangle] pub extern "C" fn aero_rand_range(min_val: i64, max_val: i64) -> i64 {
     if max_val <= min_val { return min_val; }
-    min_val + (next_u64() % ((max_val - min_val) as u64)) as i64
+    let span = (max_val as i128 - min_val as i128) as u128;
+    (min_val as i128 + (next_u64() as u128 % span) as i128) as i64
 }
 #[no_mangle] pub extern "C" fn aero_rand_f64() -> f64 { (next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64)) }
 
@@ -723,7 +774,17 @@ static SELECTED_NAME: OnceLock<Mutex<String>> = OnceLock::new();
     false
 }
 #[no_mangle] pub extern "C" fn aero_mem_pid() -> i64 { SELECTED_PID.load(Ordering::Relaxed) }
-#[no_mangle] pub extern "C" fn aero_mem_is_running() -> bool { SELECTED_PID.load(Ordering::Relaxed) > 0 }
+#[no_mangle] pub extern "C" fn aero_mem_is_running() -> bool {
+    let pid = SELECTED_PID.load(Ordering::Relaxed);
+    if pid <= 0 {
+        return false;
+    }
+    let alive = aero_proc_exists_pid(pid);
+    if !alive {
+        SELECTED_PID.store(-1, Ordering::Relaxed);
+    }
+    alive
+}
 #[no_mangle] pub extern "C" fn aero_mem_status() -> *mut c_char { alloc_cstr(if SELECTED_PID.load(Ordering::Relaxed) > 0 { "running" } else { "not_found" }) }
 #[no_mangle] pub extern "C" fn aero_mem_info() -> *mut c_char {
     let pid = SELECTED_PID.load(Ordering::Relaxed);

@@ -113,11 +113,58 @@ fn is_valid_permission(p: &str) -> bool {
     )
 }
 
+thread_local! {
+    static TL_ACTIVE_MOD: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    static TL_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn tl_active_mod() -> Option<String> {
+    TL_ACTIVE_MOD.with(|c| c.borrow().clone())
+}
+
+fn tl_set_active_mod(val: Option<String>) {
+    TL_ACTIVE_MOD.with(|c| *c.borrow_mut() = val);
+}
+
+fn tl_callback_depth() -> usize {
+    TL_CALLBACK_DEPTH.with(|c| c.get())
+}
+
+fn is_safe_mod_file_path(raw: &str) -> bool {
+    use std::path::Component;
+    if raw.is_empty() || raw.starts_with("\\\\") || raw.contains('\0') {
+        return false;
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => return false,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::Normal(_) => depth += 1,
+        }
+    }
+    true
+}
+
 impl ModRuntime {
     fn actor_label(&self) -> String {
-        self.active_mod
-            .clone()
+        tl_active_mod()
+            .or_else(|| self.active_mod.clone())
             .unwrap_or_else(|| "host".to_string())
+    }
+
+    fn current_mod(&self) -> Option<String> {
+        tl_active_mod().or_else(|| self.active_mod.clone())
     }
 
     fn log(&mut self, msg: String) {
@@ -137,10 +184,10 @@ impl ModRuntime {
     }
 
     fn check_perm(&mut self, perm: &str, action: &str) -> bool {
-        let Some(ref mid) = self.active_mod.clone() else {
+        let Some(mid) = self.current_mod() else {
             return true; // Trusted host context
         };
-        let Some(info) = self.mods.get(mid) else {
+        let Some(info) = self.mods.get(&mid) else {
             self.record_violation(action, "unknown active mod");
             return false;
         };
@@ -157,13 +204,13 @@ impl ModRuntime {
 }
 
 fn check_mem_perm(perm: &str, action: &str) -> bool {
-    let mut rt = mod_rt().lock().unwrap();
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
     rt.check_perm(perm, action)
 }
 
 fn is_host_context() -> bool {
-    let rt = mod_rt().lock().unwrap();
-    rt.active_mod.is_none()
+    let rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    rt.current_mod().is_none()
 }
 
 fn log_mod_audit(msg: String) {
@@ -530,7 +577,10 @@ pub unsafe extern "C" fn aero_mod_set_str(key: *const c_char, new_val: *const c_
 
 #[no_mangle]
 pub extern "C" fn aero_mod_list_states() -> *mut c_char {
-    let rt = mod_rt().lock().unwrap();
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    if !rt.check_perm("state:read", "list_states") {
+        return alloc_cstr("");
+    }
     let mut lines = Vec::new();
     for (k, e) in &rt.states {
         let mode = if e.writable { "RW" } else { "RO" };
@@ -686,7 +736,11 @@ pub unsafe extern "C" fn aero_mod_require(id: *const c_char) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn aero_mod_begin(id: *const c_char) -> bool {
     let mid = cstr_to_str(id);
-    let mut rt = mod_rt().lock().unwrap();
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.current_mod().is_some() {
+        rt.record_violation(&format!("begin_mod({})", mid), "cannot switch mod context from inside a mod");
+        return false;
+    }
     let Some(m) = rt.mods.get(mid) else {
         rt.record_violation(&format!("begin_mod({})", mid), "unregistered mod");
         return false;
@@ -695,13 +749,20 @@ pub unsafe extern "C" fn aero_mod_begin(id: *const c_char) -> bool {
         rt.record_violation(&format!("begin_mod({})", mid), "mod is disabled");
         return false;
     }
+    tl_set_active_mod(Some(mid.to_string()));
     rt.active_mod = Some(mid.to_string());
     true
 }
 
 #[no_mangle]
 pub extern "C" fn aero_mod_end() {
-    let mut rt = mod_rt().lock().unwrap();
+    if tl_callback_depth() > 0 {
+        let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+        rt.record_violation("end_mod", "mod callbacks cannot escape sandbox via end_mod()");
+        return;
+    }
+    tl_set_active_mod(None);
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
     rt.active_mod = None;
 }
 
@@ -805,7 +866,16 @@ pub unsafe extern "C" fn aero_mod_on_filter(
 
 #[no_mangle]
 pub extern "C" fn aero_mod_unhook(hook_id: i64) -> bool {
-    let mut rt = mod_rt().lock().unwrap();
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    let caller = rt.current_mod();
+    if let Some(ref mid) = caller {
+        let owns_ev = rt.event_hooks.iter().any(|h| h.id == hook_id && h.owner_mod == *mid);
+        let owns_fl = rt.filter_hooks.iter().any(|h| h.id == hook_id && h.owner_mod == *mid);
+        if !owns_ev && !owns_fl {
+            rt.record_violation(&format!("unhook({})", hook_id), "mods may only unhook their own hooks");
+            return false;
+        }
+    }
     let b1 = rt.event_hooks.len();
     rt.event_hooks.retain(|h| h.id != hook_id);
     let b2 = rt.filter_hooks.len();
@@ -817,7 +887,7 @@ pub extern "C" fn aero_mod_unhook(hook_id: i64) -> bool {
 pub unsafe extern "C" fn aero_mod_emit(event: *const c_char, payload: i64) -> i64 {
     let ev = cstr_to_str(event);
     let to_call: Vec<(String, usize, bool)> = {
-        let mut rt = mod_rt().lock().unwrap();
+        let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
         if !rt.check_perm("event:emit", &format!("emit({})", ev)) {
             return 0;
         }
@@ -837,18 +907,18 @@ pub unsafe extern "C" fn aero_mod_emit(event: *const c_char, payload: i64) -> i6
             .collect()
     };
 
-    let prev_mod = mod_rt().lock().unwrap().active_mod.clone();
+    let prev_mod = tl_active_mod();
     let mut count = 0i64;
     for (owner, addr, _) in to_call {
-        {
-            let mut rt = mod_rt().lock().unwrap();
-            rt.active_mod = if owner == "host" { None } else { Some(owner) };
-        }
+        let next = if owner == "host" { None } else { Some(owner) };
+        tl_set_active_mod(next);
+        TL_CALLBACK_DEPTH.with(|c| c.set(c.get() + 1));
         let f: extern "C" fn(i64) = std::mem::transmute(addr);
         f(payload);
+        TL_CALLBACK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
         count += 1;
     }
-    mod_rt().lock().unwrap().active_mod = prev_mod;
+    tl_set_active_mod(prev_mod);
     count
 }
 
@@ -856,7 +926,7 @@ pub unsafe extern "C" fn aero_mod_emit(event: *const c_char, payload: i64) -> i6
 pub unsafe extern "C" fn aero_mod_emit_notify(event: *const c_char) -> i64 {
     let ev = cstr_to_str(event);
     let to_call: Vec<(String, usize)> = {
-        let mut rt = mod_rt().lock().unwrap();
+        let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
         if !rt.check_perm("event:emit", &format!("emit_notify({})", ev)) {
             return 0;
         }
@@ -876,18 +946,18 @@ pub unsafe extern "C" fn aero_mod_emit_notify(event: *const c_char) -> i64 {
             .collect()
     };
 
-    let prev_mod = mod_rt().lock().unwrap().active_mod.clone();
+    let prev_mod = tl_active_mod();
     let mut count = 0i64;
     for (owner, addr) in to_call {
-        {
-            let mut rt = mod_rt().lock().unwrap();
-            rt.active_mod = if owner == "host" { None } else { Some(owner) };
-        }
+        let next = if owner == "host" { None } else { Some(owner) };
+        tl_set_active_mod(next);
+        TL_CALLBACK_DEPTH.with(|c| c.set(c.get() + 1));
         let f: extern "C" fn() = std::mem::transmute(addr);
         f();
+        TL_CALLBACK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
         count += 1;
     }
-    mod_rt().lock().unwrap().active_mod = prev_mod;
+    tl_set_active_mod(prev_mod);
     count
 }
 
@@ -895,7 +965,7 @@ pub unsafe extern "C" fn aero_mod_emit_notify(event: *const c_char) -> i64 {
 pub unsafe extern "C" fn aero_mod_emit_filter(hook: *const c_char, initial_val: i64) -> i64 {
     let hk = cstr_to_str(hook);
     let to_call: Vec<(String, usize)> = {
-        let mut rt = mod_rt().lock().unwrap();
+        let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
         if !rt.check_perm("event:emit", &format!("emit_filter({})", hk)) {
             return initial_val;
         }
@@ -914,17 +984,17 @@ pub unsafe extern "C" fn aero_mod_emit_filter(hook: *const c_char, initial_val: 
             .collect()
     };
 
-    let prev_mod = mod_rt().lock().unwrap().active_mod.clone();
+    let prev_mod = tl_active_mod();
     let mut cur = initial_val;
     for (owner, addr) in to_call {
-        {
-            let mut rt = mod_rt().lock().unwrap();
-            rt.active_mod = if owner == "host" { None } else { Some(owner) };
-        }
+        let next = if owner == "host" { None } else { Some(owner) };
+        tl_set_active_mod(next);
+        TL_CALLBACK_DEPTH.with(|c| c.set(c.get() + 1));
         let f: extern "C" fn(i64) -> i64 = std::mem::transmute(addr);
         cur = f(cur);
+        TL_CALLBACK_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
     }
-    mod_rt().lock().unwrap().active_mod = prev_mod;
+    tl_set_active_mod(prev_mod);
     cur
 }
 
@@ -932,7 +1002,10 @@ pub unsafe extern "C" fn aero_mod_emit_filter(hook: *const c_char, initial_val: 
 
 #[no_mangle]
 pub extern "C" fn aero_mod_snapshot_state() -> i64 {
-    let mut rt = mod_rt().lock().unwrap();
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    if !rt.check_perm("state:read", "snapshot_state") {
+        return -1;
+    }
     let sid = fresh_id();
     let snap = rt.states.clone();
     rt.state_snapshots.insert(sid, snap);
@@ -941,9 +1014,19 @@ pub extern "C" fn aero_mod_snapshot_state() -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn aero_mod_snapshot_free(snap_id: i64) {
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.current_mod().is_some() {
+        rt.record_violation("snapshot_free", "only host may free state snapshots");
+        return;
+    }
+    rt.state_snapshots.remove(&snap_id);
+}
+
+#[no_mangle]
 pub extern "C" fn aero_mod_rollback_state(snap_id: i64) -> bool {
-    let mut rt = mod_rt().lock().unwrap();
-    if rt.active_mod.is_some() {
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.current_mod().is_some() {
         rt.record_violation("rollback_state", "only host may rollback state snapshots");
         return false;
     }
@@ -992,8 +1075,29 @@ pub unsafe extern "C" fn aero_mod_load_patch_file(path: *const c_char) -> bool {
     let mut state_patches: Vec<(String, String)> = Vec::new();
 
     for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        let line = line.split("//").next().unwrap_or("").trim();
+        // Strip comments (# or //) only outside double-quoted strings
+        let mut clean = String::new();
+        let mut in_q = false;
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' {
+                in_q = !in_q;
+                clean.push('"');
+                i += 1;
+            } else if !in_q && b == b'#' {
+                break;
+            } else if !in_q && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            } else if let Some(ch) = raw_line[i..].chars().next() {
+                clean.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let line = clean.trim();
         if line.is_empty() {
             continue;
         }
@@ -1146,14 +1250,23 @@ pub extern "C" fn aero_mod_violation_count() -> i64 {
 
 #[no_mangle]
 pub extern "C" fn aero_mod_clear_audit() {
-    let mut rt = mod_rt().lock().unwrap();
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.current_mod().is_some() {
+        rt.record_violation("clear_audit", "only host may clear audit logs");
+        return;
+    }
     rt.audit.clear();
     rt.violations = 0;
 }
 
 #[no_mangle]
 pub extern "C" fn aero_mod_reset() {
-    let mut rt = mod_rt().lock().unwrap();
+    let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.current_mod().is_some() {
+        rt.record_violation("reset", "only host may reset modding runtime");
+        return;
+    }
+    tl_set_active_mod(None);
     *rt = ModRuntime::default();
 }
 
@@ -1424,17 +1537,22 @@ pub unsafe extern "C" fn aero_memedit_load_file(path: *const c_char) -> i64 {
         return -1;
     }
     let p = cstr_to_str(path);
+    if !is_host_context() && !is_safe_mod_file_path(p) {
+        let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+        rt.record_violation("memedit.load_file", "mods cannot access absolute/UNC/parent paths");
+        return -1;
+    }
     let Ok(meta) = fs::metadata(p) else {
         return -1;
     };
-    if meta.len() as usize > MAX_BUFFER_BYTES {
+    if meta.len() > MAX_BUFFER_BYTES as u64 {
         return -1;
     }
     let Ok(data) = fs::read(p) else {
         return -1;
     };
     let id = fresh_id();
-    let mut store = mem_store().lock().unwrap();
+    let mut store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     store.buffers.insert(
         id,
         SafeBuffer {
@@ -1457,6 +1575,11 @@ pub unsafe extern "C" fn aero_memedit_save_file(
     }
     let p_str = cstr_to_str(path);
     if p_str.is_empty() {
+        return false;
+    }
+    if !is_host_context() && !is_safe_mod_file_path(p_str) {
+        let mut rt = mod_rt().lock().unwrap_or_else(|e| e.into_inner());
+        rt.record_violation("memedit.save_file", "mods cannot write absolute/UNC/parent paths");
         return false;
     }
     let bytes = {
@@ -1531,8 +1654,15 @@ pub extern "C" fn aero_memedit_sha256(buf_id: i64) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_free(buf_id: i64) {
-    let mut store = mem_store().lock().unwrap();
+    if !check_mem_perm("mem:write", "memedit.free") {
+        return;
+    }
+    let mut store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     store.buffers.remove(&buf_id);
+    store.scans.retain(|_, s| s.buf_id != buf_id);
+    store.snapshots.retain(|_, s| s.buf_id != buf_id);
+    store.freezes.retain(|f| f.buf_id != buf_id);
+    store.watchpoints.retain(|_, w| w.buf_id != buf_id);
 }
 
 // --- Bounds-Checked Typed Little-Endian Reads & Writes ---
@@ -1626,7 +1756,7 @@ pub extern "C" fn aero_memedit_read_str(buf_id: i64, off: i64, max_len: i64) -> 
     if o >= b.data.len() {
         return alloc_cstr("");
     }
-    let end = (o + max_len as usize).min(b.data.len());
+    let end = o.saturating_add(max_len as usize).min(b.data.len());
     let sl = &b.data[o..end];
     let nul = sl.iter().position(|&c| c == 0).unwrap_or(sl.len());
     alloc_cstr(&String::from_utf8_lossy(&sl[..nul]))
@@ -1755,13 +1885,15 @@ pub extern "C" fn aero_memedit_hex_dump(buf_id: i64, off: i64, len: i64) -> *mut
 
 // --- Multi-Pass Value & AOB Pattern Scanner (Sandboxed Buffer Only) ---
 
+const MAX_SCAN_HITS: usize = 500_000;
+
 #[no_mangle]
 pub extern "C" fn aero_memedit_scan_i32(buf_id: i64, target: i64) -> i64 {
     if !check_mem_perm("mem:read", "memedit.scan_i32") {
         return -1;
     }
     let needle = (target as i32).to_le_bytes();
-    let mut store = mem_store().lock().unwrap();
+    let mut store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(b) = store.buffers.get(&buf_id) else {
         return -1;
     };
@@ -1772,6 +1904,9 @@ pub extern "C" fn aero_memedit_scan_i32(buf_id: i64, target: i64) -> i64 {
             if b.data[i..i + 4] == needle {
                 offsets.push(i);
                 prev_bytes.push(needle.to_vec());
+                if offsets.len() >= MAX_SCAN_HITS {
+                    break;
+                }
             }
         }
     }
@@ -1806,6 +1941,9 @@ pub extern "C" fn aero_memedit_scan_i64(buf_id: i64, target: i64) -> i64 {
             if b.data[i..i + 8] == needle {
                 offsets.push(i);
                 prev_bytes.push(needle.to_vec());
+                if offsets.len() >= MAX_SCAN_HITS {
+                    break;
+                }
             }
         }
     }
@@ -1842,6 +1980,9 @@ pub extern "C" fn aero_memedit_scan_f32(buf_id: i64, target: f64, eps: f64) -> i
             if v.is_finite() && (v - target).abs() <= tol {
                 offsets.push(i);
                 prev_bytes.push(sl.to_vec());
+                if offsets.len() >= MAX_SCAN_HITS {
+                    break;
+                }
             }
         }
     }
@@ -1880,6 +2021,9 @@ pub extern "C" fn aero_memedit_scan_f64(buf_id: i64, target: f64, eps: f64) -> i
             if v.is_finite() && (v - target).abs() <= tol {
                 offsets.push(i);
                 prev_bytes.push(sl.to_vec());
+                if offsets.len() >= MAX_SCAN_HITS {
+                    break;
+                }
             }
         }
     }
@@ -2756,8 +2900,8 @@ pub extern "C" fn aero_memedit_scan_pointer(
         return -1;
     }
     let w = if ptr_width == 4 { 4usize } else { 8usize };
-    let lo = (target_off - max_delta).max(0) as u64;
-    let hi = (target_off + max_delta) as u64;
+    let lo = target_off.saturating_sub(max_delta).max(0) as u64;
+    let hi = target_off.saturating_add(max_delta) as u64;
 
     let mut store = mem_store().lock().unwrap();
     let Some(b) = store.buffers.get(&buf_id) else {
@@ -2815,7 +2959,14 @@ fn parse_int_or_hex(raw: &str) -> Option<i64> {
         return None;
     }
     if let Some(neg) = s.strip_prefix('-') {
-        return parse_int_or_hex(neg).map(|v| -v);
+        if neg.starts_with('-') || neg.starts_with('+') {
+            return None;
+        }
+        if let Some(hx) = neg.strip_prefix("0x").or_else(|| neg.strip_prefix("0X")) {
+            let u = u64::from_str_radix(hx, 16).ok()?;
+            return (0u64.wrapping_sub(u) as i64).into();
+        }
+        return s.parse::<i64>().ok();
     }
     if let Some(hx) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         i64::from_str_radix(hx, 16).ok()
@@ -2894,10 +3045,13 @@ pub unsafe extern "C" fn aero_memedit_parse_hex(s: *const c_char) -> i64 {
 
 // --- Pure Rust Safe Recursive-Descent Expression & Condition Evaluator (for HT Engine) ---
 
+const MAX_EXPR_DEPTH: usize = 64;
+
 struct ExprParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     current: f64,
+    depth: usize,
 }
 
 impl<'a> ExprParser<'a> {
@@ -2906,6 +3060,7 @@ impl<'a> ExprParser<'a> {
             bytes: src.as_bytes(),
             pos: 0,
             current,
+            depth: 0,
         }
     }
 
@@ -3055,6 +3210,16 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_primary(&mut self) -> Option<f64> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = self.parse_primary_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_primary_inner(&mut self) -> Option<f64> {
         self.skip_ws();
         let ch = *self.bytes.get(self.pos)?;
         if ch == b'(' {
@@ -3132,7 +3297,7 @@ pub unsafe extern "C" fn aero_memedit_eval_formula(expr: *const c_char, current:
 pub unsafe extern "C" fn aero_memedit_eval_condition(expr: *const c_char, current: f64) -> bool {
     let s = cstr_to_str(expr);
     let mut p = ExprParser::new(s, current);
-    p.parse_or().map(|v| v != 0.0).unwrap_or(false)
+    p.parse_or().map(|v| v.is_finite() && v != 0.0).unwrap_or(false)
 }
 
 // ============================================================================
@@ -3857,6 +4022,9 @@ pub unsafe extern "C" fn aero_memedit_apply_all(
     let Some(sess) = store.scans.get(&scan_id) else {
         return 0;
     };
+    if sess.buf_id != buf_id {
+        return 0;
+    }
     let targets: Vec<(usize, String)> = sess
         .offsets
         .iter()
@@ -3920,7 +4088,10 @@ pub unsafe extern "C" fn aero_memedit_freeze_add(
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_freeze_remove(freeze_id: i64) -> bool {
-    let mut store = mem_store().lock().unwrap();
+    if !check_mem_perm("mem:write", "memedit.freeze_remove") {
+        return false;
+    }
+    let mut store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     let before = store.freezes.len();
     store.freezes.retain(|f| f.id != freeze_id);
     store.freezes.len() < before
@@ -3928,7 +4099,10 @@ pub extern "C" fn aero_memedit_freeze_remove(freeze_id: i64) -> bool {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_freeze_set_enabled(freeze_id: i64, enabled: bool) -> bool {
-    let mut store = mem_store().lock().unwrap();
+    if !check_mem_perm("mem:write", "memedit.freeze_set_enabled") {
+        return false;
+    }
+    let mut store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = store.freezes.iter_mut().find(|x| x.id == freeze_id) {
         f.enabled = enabled;
         true
@@ -3967,7 +4141,10 @@ pub extern "C" fn aero_memedit_freeze_count() -> i64 {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_freeze_list() -> *mut c_char {
-    let store = mem_store().lock().unwrap();
+    if !check_mem_perm("mem:read", "memedit.freeze_list") {
+        return alloc_cstr("");
+    }
+    let store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     let lines: Vec<String> = store
         .freezes
         .iter()
@@ -3988,7 +4165,10 @@ pub extern "C" fn aero_memedit_freeze_list() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_freeze_clear() {
-    mem_store().lock().unwrap().freezes.clear();
+    if !check_mem_perm("mem:write", "memedit.freeze_clear") {
+        return;
+    }
+    mem_store().lock().unwrap_or_else(|e| e.into_inner()).freezes.clear();
 }
 
 // --- Safe In-Process "WHO WRITES" Write-Watchpoint & Access Telemetry Engine ---
@@ -4005,8 +4185,14 @@ pub unsafe extern "C" fn aero_memedit_watch_add(
     }
     let lbl = cstr_to_str(label).trim().to_string();
     let wid = fresh_id();
-    let mut store = mem_store().lock().unwrap();
-    if !store.buffers.contains_key(&buf_id) {
+    let mut store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = store.buffers.get(&buf_id) else {
+        return -1;
+    };
+    let Some(end) = (off as usize).checked_add(size as usize) else {
+        return -1;
+    };
+    if end > b.data.len() {
         return -1;
     }
     store.watchpoints.insert(
@@ -4025,26 +4211,38 @@ pub unsafe extern "C" fn aero_memedit_watch_add(
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_remove(watch_id: i64) -> bool {
-    mem_store().lock().unwrap().watchpoints.remove(&watch_id).is_some()
+    if !check_mem_perm("mem:write", "memedit.watch_remove") {
+        return false;
+    }
+    mem_store().lock().unwrap_or_else(|e| e.into_inner()).watchpoints.remove(&watch_id).is_some()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_memedit_watch_set_tag(tag: *const c_char) {
+    if !check_mem_perm("mem:write", "memedit.watch_set_tag") {
+        return;
+    }
     let t = cstr_to_str(tag).trim().to_string();
-    let mut store = mem_store().lock().unwrap();
+    let mut store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     store.writer_tag = if t.is_empty() { None } else { Some(t) };
 }
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_clear_tag() {
-    mem_store().lock().unwrap().writer_tag = None;
+    if !check_mem_perm("mem:write", "memedit.watch_clear_tag") {
+        return;
+    }
+    mem_store().lock().unwrap_or_else(|e| e.into_inner()).writer_tag = None;
 }
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_hit_count(watch_id: i64) -> i64 {
+    if !check_mem_perm("mem:read", "memedit.watch_hit_count") {
+        return 0;
+    }
     mem_store()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .watchpoints
         .get(&watch_id)
         .map(|w| w.hits.len() as i64)
@@ -4053,14 +4251,17 @@ pub extern "C" fn aero_memedit_watch_hit_count(watch_id: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_summary(watch_id: i64) -> *mut c_char {
-    let store = mem_store().lock().unwrap();
+    if !check_mem_perm("mem:read", "memedit.watch_summary") {
+        return alloc_cstr("");
+    }
+    let store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(wp) = store.watchpoints.get(&watch_id) else {
         return alloc_cstr("");
     };
     let mut out = format!(
         "=== WHO WRITES TO 0x{:08X}..0x{:08X} ({}) | Total Writes: {} ===\n",
         wp.start,
-        wp.start + wp.size,
+        wp.start.saturating_add(wp.size),
         wp.label,
         wp.hits.len()
     );
@@ -4091,7 +4292,10 @@ pub extern "C" fn aero_memedit_watch_summary(watch_id: i64) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_log(watch_id: i64) -> *mut c_char {
-    let store = mem_store().lock().unwrap();
+    if !check_mem_perm("mem:read", "memedit.watch_log") {
+        return alloc_cstr("");
+    }
+    let store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(wp) = store.watchpoints.get(&watch_id) else {
         return alloc_cstr("");
     };
@@ -4119,14 +4323,20 @@ pub extern "C" fn aero_memedit_watch_log(watch_id: i64) -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_reset(watch_id: i64) {
-    if let Some(wp) = mem_store().lock().unwrap().watchpoints.get_mut(&watch_id) {
+    if !check_mem_perm("mem:write", "memedit.watch_reset") {
+        return;
+    }
+    if let Some(wp) = mem_store().lock().unwrap_or_else(|e| e.into_inner()).watchpoints.get_mut(&watch_id) {
         wp.hits.clear();
     }
 }
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_list() -> *mut c_char {
-    let store = mem_store().lock().unwrap();
+    if !check_mem_perm("mem:read", "memedit.watch_list") {
+        return alloc_cstr("");
+    }
+    let store = mem_store().lock().unwrap_or_else(|e| e.into_inner());
     let mut wps: Vec<_> = store.watchpoints.values().collect();
     wps.sort_by_key(|w| w.id);
     let lines: Vec<String> = wps
@@ -4143,7 +4353,10 @@ pub extern "C" fn aero_memedit_watch_list() -> *mut c_char {
 
 #[no_mangle]
 pub extern "C" fn aero_memedit_watch_clear() {
-    mem_store().lock().unwrap().watchpoints.clear();
+    if !check_mem_perm("mem:write", "memedit.watch_clear") {
+        return;
+    }
+    mem_store().lock().unwrap_or_else(|e| e.into_inner()).watchpoints.clear();
 }
 
 #[cfg(test)]

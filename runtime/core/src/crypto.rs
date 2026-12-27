@@ -192,25 +192,67 @@ pub unsafe extern "C" fn aero_crypto_hex_decode(s: *const c_char) -> *mut c_char
     alloc_cstr(&String::from_utf8_lossy(&out))
 }
 
-static UUID_CTR: AtomicU64 = AtomicU64::new(0xA3E0_0300_2026);
+static UUID_FALLBACK_CTR: AtomicU64 = AtomicU64::new(0xA3E0_0300_2026);
+
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        hAlgorithm: *mut std::os::raw::c_void,
+        pbBuffer: *mut u8,
+        cbBuffer: u32,
+        dwFlags: u32,
+    ) -> i32;
+}
+
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        return status == 0;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            return f.read_exact(buf).is_ok();
+        }
+        return false;
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = buf;
+        false
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn aero_crypto_uuid_v4() -> *mut c_char {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let c1 = UUID_CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    let mix = |mut x: u64| -> u64 {
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        x ^ (x >> 31)
-    };
-    let hi = mix(now ^ c1);
-    let lo = mix(now.wrapping_add(c1.rotate_left(17)));
     let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&hi.to_le_bytes());
-    b[8..].copy_from_slice(&lo.to_le_bytes());
+    if !fill_os_random(&mut b) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let c1 = UUID_FALLBACK_CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        let mix = |mut x: u64| -> u64 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+        let hi = mix(now ^ c1);
+        let lo = mix(now.wrapping_add(c1.rotate_left(17)));
+        b[..8].copy_from_slice(&hi.to_le_bytes());
+        b[8..].copy_from_slice(&lo.to_le_bytes());
+    }
     b[6] = (b[6] & 0x0F) | 0x40; // version 4
     b[8] = (b[8] & 0x3F) | 0x80; // RFC 4122 variant
     let s = format!(
@@ -230,5 +272,20 @@ mod tests {
             sha256_hex(b"hello"),
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
+    }
+
+    #[test]
+    fn uuid_v4_format_and_uniqueness() {
+        let p1 = aero_crypto_uuid_v4();
+        let p2 = aero_crypto_uuid_v4();
+        let s1 = unsafe { std::ffi::CStr::from_ptr(p1).to_string_lossy().into_owned() };
+        let s2 = unsafe { std::ffi::CStr::from_ptr(p2).to_string_lossy().into_owned() };
+        assert_eq!(s1.len(), 36);
+        assert_eq!(s1.as_bytes()[14], b'4');
+        assert_ne!(s1, s2);
+        unsafe {
+            let _ = std::ffi::CString::from_raw(p1);
+            let _ = std::ffi::CString::from_raw(p2);
+        }
     }
 }

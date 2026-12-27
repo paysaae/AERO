@@ -130,7 +130,7 @@ fn ff_navigate_buf(ptr: uint64, len: uint64) {
     if buf_sw(ptr, clen, "http://") {
         set got: int64 = net.net_http_get(ptr, clen, FF_HTTP_BODY, 3900)
         if got > 0 { poke64(FF_HTTP_LEN, got as uint64); poke8(a + 1, 20) }
-        else { poke64(FF_DL_BYTES, got); poke8(a + 1, 21) }
+        else { poke64(FF_HTTP_LEN, 0); poke8(a + 1, 21) }
         return
     }
     set fp: uint64 = ptr; set fl: uint64 = clen

@@ -3,7 +3,7 @@ use memory
 function main() {
     if memory.get("chrome.exe") {
         set pid = memory.pid()
-        print($"Chrome PID: {pid}")
+        print(!"Chrome PID: {pid}")
         print(memory.info())
     } else {
         print("chrome.exe bulunamadi (Chrome acik degil).")

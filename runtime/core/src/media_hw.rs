@@ -689,17 +689,21 @@ pub unsafe extern "C" fn aero_gfx_draw_rect(id: i64, x: i32, y: i32, w: i32, h: 
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_gfx_draw_circle(id: i64, cx: i32, cy: i32, r: i32, hex: *const c_char) {
+    if r < 0 {
+        return;
+    }
     let col = parse_hex_u32(cstr_to_str(hex));
-    if let Some(c) = canvases().lock().unwrap().get_mut(&id) {
-        let r2 = r * r;
-        for dy in -r..=r {
-            let py = cy + dy;
+    if let Some(c) = canvases().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        let r64 = (r as i64).min(16384);
+        let r2 = r64 * r64;
+        for dy in -r64..=r64 {
+            let py = (cy as i64) + dy;
             if py < 0 || (py as usize) >= c.height {
                 continue;
             }
-            for dx in -r..=r {
+            for dx in -r64..=r64 {
                 if dx * dx + dy * dy <= r2 {
-                    let px = cx + dx;
+                    let px = (cx as i64) + dx;
                     if px >= 0 && (px as usize) < c.width {
                         c.pixels[(py as usize) * c.width + (px as usize)] = col;
                     }
@@ -710,15 +714,20 @@ pub unsafe extern "C" fn aero_gfx_draw_circle(id: i64, cx: i32, cy: i32, r: i32,
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn aero_gfx_draw_line(id: i64, mut x0: i32, mut y0: i32, x1: i32, y1: i32, hex: *const c_char) {
+pub unsafe extern "C" fn aero_gfx_draw_line(id: i64, x0: i32, y0: i32, x1: i32, y1: i32, hex: *const c_char) {
     let col = parse_hex_u32(cstr_to_str(hex));
-    if let Some(c) = canvases().lock().unwrap().get_mut(&id) {
+    if let Some(c) = canvases().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        let mut x0 = x0 as i64;
+        let mut y0 = y0 as i64;
+        let x1 = x1 as i64;
+        let y1 = y1 as i64;
         let dx = (x1 - x0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
+        let sx: i64 = if x0 < x1 { 1 } else { -1 };
         let dy = -(y1 - y0).abs();
-        let sy = if y0 < y1 { 1 } else { -1 };
+        let sy: i64 = if y0 < y1 { 1 } else { -1 };
         let mut err = dx + dy;
-        loop {
+        let max_steps = (dx - dy).min(1_000_000) + 1;
+        for _ in 0..max_steps {
             if x0 >= 0 && y0 >= 0 && (x0 as usize) < c.width && (y0 as usize) < c.height {
                 c.pixels[(y0 as usize) * c.width + (x0 as usize)] = col;
             }

@@ -1,3 +1,5 @@
+pub mod stdlib;
+
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -93,10 +95,11 @@ impl Type {
 
     pub fn bit_width(&self) -> u32 {
         match self {
+            Type::Void => 0,
             Type::Bool => 1,
             Type::Int8 | Type::UInt8 | Type::Byte => 8,
             Type::Int16 | Type::UInt16 => 16,
-            Type::Int32 | Type::UInt32 | Type::Float32 | Type::Char => 32,
+            Type::Int32 | Type::UInt32 | Type::Float32 | Type::Char | Type::Enum(_) => 32,
             Type::Int | Type::Int64 | Type::UInt64 | Type::Float64 => 64,
             _ => 64,
         }
@@ -130,25 +133,25 @@ impl Type {
         if let Type::Optional(inner) = self {
             return inner.is_assignable_from(src);
         }
-        if let Type::Optional(inner) = src {
-            return self.is_assignable_from(inner);
-        }
         if let (
             Type::Function { params: p1, ret: r1 },
             Type::Function { params: p2, ret: r2 },
         ) = (self, src)
         {
             return p1.len() == p2.len()
-                && p1.iter().zip(p2.iter()).all(|(a, b)| a.is_assignable_from(b))
+                && p1.iter().zip(p2.iter()).all(|(a, b)| b.is_assignable_from(a))
                 && r1.is_assignable_from(r2);
         }
         if let (Type::Array(a), Type::Array(b)) = (self, src) {
-            return a.is_assignable_from(b) || matches!(**b, Type::Unknown);
+            return a.canonical_int() == b.canonical_int() || matches!(**b, Type::Unknown);
         }
         false
     }
 
     pub fn common_numeric(a: &Type, b: &Type) -> Option<Type> {
+        if !a.is_numeric() || !b.is_numeric() {
+            return None;
+        }
         if a == b {
             return Some(a.clone());
         }

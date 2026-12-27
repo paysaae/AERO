@@ -323,9 +323,14 @@ pub extern "C" fn aero_ai_net_new() -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn aero_ai_net_add_layer(id: i64, in_dim: i32, out_dim: i32, act: *const c_char) {
     let activation = Activation::from_str(cstr_to_str(act));
-    if let Some(net) = nets().lock().unwrap().get_mut(&id) {
+    if let Some(net) = nets().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        let actual_in = net
+            .layers
+            .last()
+            .map(|prev| prev.out_dim)
+            .unwrap_or_else(|| in_dim.max(1) as usize);
         net.layers.push(DenseLayer::new(
-            in_dim.max(1) as usize,
+            actual_in,
             out_dim.max(1) as usize,
             activation,
         ));
@@ -759,6 +764,10 @@ pub unsafe extern "C" fn aero_ai_mlp_save(net_id: i64, path: *const c_char) -> b
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_ai_mlp_load(path: *const c_char) -> i64 {
+    const MAX_DIM: usize = 65_536;
+    const MAX_WEIGHTS: usize = 16_000_000;
+    const MAX_LAYERS: usize = 128;
+
     let Ok(content) = fs::read_to_string(cstr_to_str(path)) else {
         return -1;
     };
@@ -768,6 +777,7 @@ pub unsafe extern "C" fn aero_ai_mlp_load(path: *const c_char) -> i64 {
     }
     let mut net = NeuralNet::new();
     let mut cur_layer: Option<DenseLayer> = None;
+    let mut total_weights: usize = 0;
     for line in lines {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.is_empty() {
@@ -775,31 +785,48 @@ pub unsafe extern "C" fn aero_ai_mlp_load(path: *const c_char) -> i64 {
         }
         match parts[0] {
             "LR" if parts.len() >= 2 => {
-                net.lr = parts[1].parse().unwrap_or(0.02);
+                if let Ok(lr) = parts[1].parse::<f64>() {
+                    if lr.is_finite() && lr > 0.0 {
+                        net.lr = lr;
+                    }
+                }
             }
             "L" if parts.len() >= 4 => {
                 if let Some(prev) = cur_layer.take() {
                     net.layers.push(prev);
                 }
-                let in_d: usize = parts[1].parse().unwrap_or(1);
-                let out_d: usize = parts[2].parse().unwrap_or(1);
+                if net.layers.len() >= MAX_LAYERS {
+                    return -1;
+                }
+                let Ok(in_d) = parts[1].parse::<usize>() else { return -1; };
+                let Ok(out_d) = parts[2].parse::<usize>() else { return -1; };
+                if in_d == 0 || out_d == 0 || in_d > MAX_DIM || out_d > MAX_DIM {
+                    return -1;
+                }
+                let Some(w_cnt) = in_d.checked_mul(out_d) else { return -1; };
+                total_weights = total_weights.saturating_add(w_cnt);
+                if total_weights > MAX_WEIGHTS {
+                    return -1;
+                }
                 let act = Activation::from_str(parts[3]);
                 cur_layer = Some(DenseLayer::new(in_d, out_d, act));
             }
             "W" => {
                 if let Some(ref mut l) = cur_layer {
                     let parsed: Vec<f64> = parts[1..].iter().filter_map(|s| s.parse().ok()).collect();
-                    if parsed.len() == l.weights.len() {
-                        l.weights = parsed;
+                    if parsed.len() != l.weights.len() {
+                        return -1;
                     }
+                    l.weights = parsed;
                 }
             }
             "B" => {
                 if let Some(ref mut l) = cur_layer {
                     let parsed: Vec<f64> = parts[1..].iter().filter_map(|s| s.parse().ok()).collect();
-                    if parsed.len() == l.biases.len() {
-                        l.biases = parsed;
+                    if parsed.len() != l.biases.len() {
+                        return -1;
                     }
+                    l.biases = parsed;
                 }
             }
             _ => {}
@@ -809,7 +836,7 @@ pub unsafe extern "C" fn aero_ai_mlp_load(path: *const c_char) -> i64 {
         net.layers.push(last);
     }
     let id = fresh_id();
-    nets().lock().unwrap().insert(id, net);
+    nets().lock().unwrap_or_else(|e| e.into_inner()).insert(id, net);
     id
 }
 
@@ -918,7 +945,7 @@ pub extern "C" fn aero_ai_tensor_add(a_id: i64, b_id: i64) -> i64 {
         let (Some(a), Some(b)) = (g.get(&a_id), g.get(&b_id)) else {
             return -1;
         };
-        if a.data.len() != b.data.len() {
+        if a.rows != b.rows || a.cols != b.cols {
             return -1;
         }
         let data: Vec<f64> = a.data.iter().zip(b.data.iter()).map(|(x, y)| x + y).collect();
@@ -951,14 +978,21 @@ pub extern "C" fn aero_ai_tensor_softmax(id_in: i64) -> i64 {
         for r in 0..t.rows {
             let start = r * t.cols;
             let row = &t.data[start..start + t.cols];
-            let max_v = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let max_v = row.iter().copied().filter(|x| x.is_finite()).fold(f64::NEG_INFINITY, f64::max);
+            if !max_v.is_finite() {
+                let u = if t.cols > 0 { 1.0 / (t.cols as f64) } else { 0.0 };
+                for c in 0..t.cols {
+                    data[start + c] = u;
+                }
+                continue;
+            }
             let mut sum = 0.0;
             for c in 0..t.cols {
-                let e = (row[c] - max_v).exp();
-                data[start + c] = e;
-                sum += e;
+                let v = if row[c].is_finite() { (row[c] - max_v).clamp(-700.0, 0.0).exp() } else { 0.0 };
+                data[start + c] = v;
+                sum += v;
             }
-            if sum > 0.0 {
+            if sum > 0.0 && sum.is_finite() {
                 for c in 0..t.cols {
                     data[start + c] /= sum;
                 }
@@ -1228,7 +1262,25 @@ pub unsafe extern "C" fn aero_ai_bot_load(path: *const c_char) -> i64 {
     if lines.next() != Some("AEROBOT_V1") {
         return -1;
     }
-    let unesc = |s: &str| s.replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\");
+    let unesc = |s: &str| -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\\') => out.push('\\'),
+                    Some(o) => out.push(o),
+                    None => {}
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
     let mut bot = AeroBot {
         examples: Vec::new(),
         idf: HashMap::new(),
@@ -1924,21 +1976,29 @@ fn parse_json_string_at(s: &str, start_after_quote: usize) -> String {
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'b' => out.push('\x08'),
-                b'u' if i + 4 < bytes.len() => {
+                b'f' => out.push('\x0C'),
+                b'u' if i + 4 < bytes.len()
+                    && s.is_char_boundary(i + 1)
+                    && s.is_char_boundary(i + 5) =>
+                {
                     let hex = &s[i + 1..i + 5];
                     if let Ok(code) = u16::from_str_radix(hex, 16) {
-                        // Handle UTF-16 surrogate pairs (e.g. emojis)
+                        // Handle UTF-16 surrogate pairs (e.g. emojis) safely
                         if (0xD800..=0xDBFF).contains(&code)
                             && i + 10 < bytes.len()
+                            && s.is_char_boundary(i + 7)
+                            && s.is_char_boundary(i + 11)
                             && &s[i + 5..i + 7] == "\\u"
                         {
                             if let Ok(low) = u16::from_str_radix(&s[i + 7..i + 11], 16) {
-                                let cp = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let cp = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                    }
+                                    i += 10;
                                 }
-                                i += 10;
                             }
                         } else if let Some(ch) = char::from_u32(code as u32) {
                             out.push(ch);
@@ -1985,10 +2045,30 @@ fn extract_ollama_content(body: &str) -> Option<String> {
     Some(content.trim().to_string())
 }
 
+fn is_allowed_llm_host(host: &str) -> bool {
+    if host.is_empty() || host.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0 || b.is_ascii_whitespace()) {
+        return false;
+    }
+    if std::env::var("AERO_AI_ALLOW_REMOTE_HOST").map(|v| v == "1").unwrap_or(false) {
+        return true;
+    }
+    let host_only = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host)
+    };
+    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+}
+
 fn send_ollama_chat(host: &str, model: &str, sys_prompt: &str, history: &[(String, String)]) -> Result<String, String> {
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
+
+    const MAX_LLM_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+    if !is_allowed_llm_host(host) {
+        return Err("Guvenlik: Yalnizca yerel loopback (127.0.0.1/localhost) LLM sunucularina izin verilir.".to_string());
+    }
 
     let mut msgs = String::from("[");
     let mut first = true;
@@ -2018,7 +2098,12 @@ fn send_ollama_chat(host: &str, model: &str, sys_prompt: &str, history: &[(Strin
         msgs
     );
 
-    let mut stream = TcpStream::connect(host)
+    let sock_addr = host
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.next())
+        .ok_or_else(|| format!("Gecersiz Ollama adresi: {}", host))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
         .map_err(|_| format!("Ollama sunucusuna baglanilamadi ({}). 'ollama serve' calistirin.", host))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -2036,13 +2121,20 @@ fn send_ollama_chat(host: &str, model: &str, sys_prompt: &str, history: &[(Strin
 
     let mut resp = Vec::new();
     stream
+        .take(MAX_LLM_RESPONSE_BYTES)
         .read_to_end(&mut resp)
         .map_err(|e| format!("Yanit okunamadi: {}", e))?;
 
     let Some(hdr_end) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("Gecersiz HTTP yaniti.".to_string());
     };
-    let headers = String::from_utf8_lossy(&resp[..hdr_end]).to_ascii_lowercase();
+    let headers_raw = String::from_utf8_lossy(&resp[..hdr_end]);
+    let status_ok = headers_raw
+        .lines()
+        .next()
+        .map(|l| l.contains(" 200 "))
+        .unwrap_or(false);
+    let headers = headers_raw.to_ascii_lowercase();
     let raw_body = &resp[hdr_end + 4..];
     let body_bytes = if headers.contains("transfer-encoding: chunked") {
         decode_chunked_body(raw_body)
@@ -2051,9 +2143,11 @@ fn send_ollama_chat(host: &str, model: &str, sys_prompt: &str, history: &[(Strin
     };
     let body_str = String::from_utf8_lossy(&body_bytes);
 
-    if let Some(reply) = extract_ollama_content(&body_str) {
-        if !reply.is_empty() {
-            return Ok(reply);
+    if status_ok {
+        if let Some(reply) = extract_ollama_content(&body_str) {
+            if !reply.is_empty() {
+                return Ok(reply);
+            }
         }
     }
     if let Some(err_pos) = body_str.find("\"error\"") {
@@ -2071,7 +2165,7 @@ fn send_ollama_chat(host: &str, model: &str, sys_prompt: &str, history: &[(Strin
 #[no_mangle]
 pub unsafe extern "C" fn aero_ai_llm_new(model: *const c_char, system_prompt: *const c_char) -> i64 {
     let id = fresh_id();
-    llms().lock().unwrap().insert(
+    llms().lock().unwrap_or_else(|e| e.into_inner()).insert(
         id,
         LlmSession {
             host: "127.0.0.1:11434".to_string(),
@@ -2085,48 +2179,60 @@ pub unsafe extern "C" fn aero_ai_llm_new(model: *const c_char, system_prompt: *c
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_ai_llm_set_host(id: i64, host_port: *const c_char) {
-    if let Some(s) = llms().lock().unwrap().get_mut(&id) {
-        s.host = cstr_to_str(host_port).to_string();
+    let h = cstr_to_str(host_port).trim();
+    if !is_allowed_llm_host(h) {
+        return;
+    }
+    if let Some(s) = llms().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+        s.host = h.to_string();
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_ai_llm_available(host_port: *const c_char) -> bool {
-    use std::net::TcpStream;
-    let h = cstr_to_str(host_port);
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let h = cstr_to_str(host_port).trim();
     let target = if h.is_empty() { "127.0.0.1:11434" } else { h };
-    TcpStream::connect(target).is_ok()
+    if !is_allowed_llm_host(target) {
+        return false;
+    }
+    let Some(addr) = target.to_socket_addrs().ok().and_then(|mut it| it.next()) else {
+        return false;
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aero_ai_llm_chat(id: i64, user_msg: *const c_char) -> *mut c_char {
     let msg = cstr_to_str(user_msg).to_string();
-    let (host, model, sys_prompt, mut hist) = {
-        let mut g = llms().lock().unwrap();
+    let (host, model, sys_prompt, hist, pushed_idx) = {
+        let mut g = llms().lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = g.get_mut(&id) else {
             return alloc_cstr("Gecersiz LLM oturumu.");
         };
-        s.history.push(("user".to_string(), msg));
-        // Keep last 24 turns so context stays fast & sharp
-        if s.history.len() > 24 {
-            let drain_n = s.history.len() - 24;
+        // Trim in user+assistant pairs before pushing the new user turn
+        while s.history.len() >= 24 {
+            let drain_n = if s.history.len() >= 2 { 2 } else { 1 };
             s.history.drain(0..drain_n);
         }
-        (s.host.clone(), s.model.clone(), s.system_prompt.clone(), s.history.clone())
+        s.history.push(("user".to_string(), msg.clone()));
+        let idx = s.history.len() - 1;
+        (s.host.clone(), s.model.clone(), s.system_prompt.clone(), s.history.clone(), idx)
     };
 
     match send_ollama_chat(&host, &model, &sys_prompt, &hist) {
         Ok(reply) => {
-            if let Some(s) = llms().lock().unwrap().get_mut(&id) {
+            if let Some(s) = llms().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
                 s.history.push(("assistant".to_string(), reply.clone()));
             }
             alloc_cstr(&reply)
         }
         Err(err_msg) => {
-            // Roll back failed user turn
-            let _ = hist.pop();
-            if let Some(s) = llms().lock().unwrap().get_mut(&id) {
-                s.history.pop();
+            if let Some(s) = llms().lock().unwrap_or_else(|e| e.into_inner()).get_mut(&id) {
+                if s.history.get(pushed_idx).map(|(r, m)| r == "user" && m == &msg).unwrap_or(false) {
+                    s.history.remove(pushed_idx);
+                }
             }
             alloc_cstr(&err_msg)
         }

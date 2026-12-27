@@ -124,8 +124,34 @@ pub fn validate_arc(doc: &ArcDocument, arc_file: &Path) -> Result<ValidatedArcCo
                 )),
             },
             "link" => match &entry.value {
-                ArcValue::Str(s) => link_libs.push(s.clone()),
-                ArcValue::List(vs) => link_libs.extend(vs.clone()),
+                ArcValue::Str(s) => {
+                    if !is_safe_link_lib(s) {
+                        bag.push(AeroError::new(
+                            "E821",
+                            ErrorCategory::Build,
+                            entry.value_span.clone(),
+                            format!("Unsafe or invalid linker library entry '{}'. Linker flags and response files are forbidden.", s),
+                            "Specify only a plain library filename such as \"user32.lib\".",
+                        ));
+                    } else {
+                        link_libs.push(s.clone());
+                    }
+                }
+                ArcValue::List(vs) => {
+                    for s in vs {
+                        if !is_safe_link_lib(s) {
+                            bag.push(AeroError::new(
+                                "E821",
+                                ErrorCategory::Build,
+                                entry.value_span.clone(),
+                                format!("Unsafe or invalid linker library entry '{}'. Linker flags and response files are forbidden.", s),
+                                "Specify only plain library filenames such as [\"user32.lib\"].",
+                            ));
+                        } else {
+                            link_libs.push(s.clone());
+                        }
+                    }
+                }
                 _ => bag.push(AeroError::new(
                     "E809",
                     ErrorCategory::Build,
@@ -260,20 +286,53 @@ pub fn validate_arc(doc: &ArcDocument, arc_file: &Path) -> Result<ValidatedArcCo
                 ArcMode::Gui
             }
             "library" => {
-                if ft == Some(ArcFileType::Exe) {
+                if ft == Some(ArcFileType::Exe) || ft == Some(ArcFileType::Sys) || ft == Some(ArcFileType::Iso) {
                     bag.push(AeroError::new(
                         "E813",
                         ErrorCategory::Build,
                         sp.clone(),
-                        "mode \"library\" is incompatible with file_type \"exe\".",
-                        "Use mode = \"console\" or mode = \"gui\" for EXE targets.",
+                        format!("mode \"library\" is incompatible with file_type {:?}.", ft.unwrap()),
+                        "Use mode = \"console\" or \"gui\" (exe), \"driver\" (sys), or \"kernel\"/\"os\" (iso).",
                     ));
                 }
                 ArcMode::Library
             }
-            "driver" => ArcMode::Driver,
-            "kernel" | "os" | "freestanding" => ArcMode::Kernel,
-            "kernel_gui" | "os_gui" => ArcMode::KernelGui,
+            "driver" => {
+                if ft.is_some() && ft != Some(ArcFileType::Sys) {
+                    bag.push(AeroError::new(
+                        "E813",
+                        ErrorCategory::Build,
+                        sp.clone(),
+                        "mode \"driver\" is only valid for file_type \"sys\".".to_string(),
+                        "Set file_type = \"sys\" for kernel drivers.",
+                    ));
+                }
+                ArcMode::Driver
+            }
+            "kernel" | "os" | "freestanding" => {
+                if ft.is_some() && ft != Some(ArcFileType::Iso) && ft != Some(ArcFileType::Obj) {
+                    bag.push(AeroError::new(
+                        "E813",
+                        ErrorCategory::Build,
+                        sp.clone(),
+                        "mode \"kernel\"/\"os\" is only valid for file_type \"iso\" or \"obj\".",
+                        "Set file_type = \"iso\" (or \"obj\") for freestanding kernels.",
+                    ));
+                }
+                ArcMode::Kernel
+            }
+            "kernel_gui" | "os_gui" => {
+                if ft.is_some() && ft != Some(ArcFileType::Iso) {
+                    bag.push(AeroError::new(
+                        "E813",
+                        ErrorCategory::Build,
+                        sp.clone(),
+                        "mode \"kernel_gui\"/\"os_gui\" is only valid for file_type \"iso\".",
+                        "Set file_type = \"iso\" for bootable GUI OS images.",
+                    ));
+                }
+                ArcMode::KernelGui
+            }
             "object" => ArcMode::Object,
             other => {
                 bag.push(AeroError::new(
@@ -281,7 +340,7 @@ pub fn validate_arc(doc: &ArcDocument, arc_file: &Path) -> Result<ValidatedArcCo
                     ErrorCategory::Build,
                     sp.clone(),
                     format!("Invalid mode '{}'.", other),
-                    "Valid values are \"console\", \"gui\", \"library\", \"driver\", \"kernel\"/\"os\", and \"object\".",
+                    "Valid values are \"console\", \"gui\", \"library\", \"driver\", \"kernel\"/\"os\", \"kernel_gui\"/\"os_gui\", and \"object\".",
                 ));
                 ArcMode::Console
             }
@@ -329,87 +388,143 @@ pub fn validate_arc(doc: &ArcDocument, arc_file: &Path) -> Result<ValidatedArcCo
                     format!("Target '{}' is not currently supported.", s),
                     "Use \"x86_64-pc-windows-msvc\" (Windows EXE/DLL/SYS/OBJ) or \"x86_64-unknown-none-elf\" (Bootable OS ISO).",
                 ));
+            } else if parsed_ft == Some(ArcFileType::Iso) && s != "x86_64-unknown-none-elf" {
+                bag.push(AeroError::new(
+                    "E815",
+                    ErrorCategory::Build,
+                    sp.clone(),
+                    "file_type \"iso\" requires target \"x86_64-unknown-none-elf\".",
+                    "Set target = \"x86_64-unknown-none-elf\" for ISO targets.",
+                ));
+            } else if matches!(parsed_ft, Some(ArcFileType::Exe | ArcFileType::Dll | ArcFileType::Sys))
+                && s != "x86_64-pc-windows-msvc"
+            {
+                bag.push(AeroError::new(
+                    "E815",
+                    ErrorCategory::Build,
+                    sp.clone(),
+                    format!("file_type {:?} requires target \"x86_64-pc-windows-msvc\".", parsed_ft.unwrap()),
+                    "Set target = \"x86_64-pc-windows-msvc\" for Windows PE targets.",
+                ));
             }
             s.clone()
         }
         None => default_target.to_string(),
     };
 
-    // Validate source exists
+    // Validate source exists & stays within project tree
     let resolved_source = if let Some((s, sp)) = &source {
-        let p = resolve_rel(&base_dir, s);
-        if !p.exists() {
-            bag.push(AeroError::new(
-                "E816",
-                ErrorCategory::Build,
-                sp.clone(),
-                format!("Source file '{}' does not exist.", p.display()),
-                "Check the 'source' path relative to the .arc file.",
-            ));
+        match resolve_confined_rel(&base_dir, s) {
+            Some(p) => {
+                if !p.is_file() {
+                    bag.push(AeroError::new(
+                        "E816",
+                        ErrorCategory::Build,
+                        sp.clone(),
+                        format!("Source file '{}' does not exist or is not a file.", p.display()),
+                        "Check the 'source' path relative to the .arc file.",
+                    ));
+                }
+                p
+            }
+            None => {
+                bag.push(AeroError::new(
+                    "E822",
+                    ErrorCategory::Build,
+                    sp.clone(),
+                    format!("Source path '{}' escapes the project directory or uses an absolute/UNC path.", s),
+                    "Use a relative path inside the project directory.",
+                ));
+                PathBuf::new()
+            }
         }
-        p
     } else {
         PathBuf::new()
     };
 
-    // Validate output extension matches file_type
+    // Validate output extension matches file_type & stays within project tree
     let resolved_output = if let Some((s, sp)) = &output {
-        let p = resolve_rel(&base_dir, s);
-        if let Some(ft) = parsed_ft {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            let expected_ext = match ft {
-                ArcFileType::Exe => "exe",
-                ArcFileType::Dll => "dll",
-                ArcFileType::Sys => "sys",
-                ArcFileType::Obj => "obj",
-                ArcFileType::Iso => "iso",
-            };
-            if ext != expected_ext {
+        match resolve_confined_rel(&base_dir, s) {
+            Some(p) => {
+                if let Some(ft) = parsed_ft {
+                    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let expected_ext = match ft {
+                        ArcFileType::Exe => "exe",
+                        ArcFileType::Dll => "dll",
+                        ArcFileType::Sys => "sys",
+                        ArcFileType::Obj => "obj",
+                        ArcFileType::Iso => "iso",
+                    };
+                    if ext != expected_ext {
+                        bag.push(AeroError::new(
+                            "E817",
+                            ErrorCategory::Build,
+                            sp.clone(),
+                            format!(
+                                "Output file extension '.{}' does not match file_type '{}'.",
+                                ext, expected_ext
+                            ),
+                            format!("Change output filename to end with '.{}'.", expected_ext),
+                        ));
+                    }
+                }
+                p
+            }
+            None => {
                 bag.push(AeroError::new(
-                    "E817",
+                    "E822",
                     ErrorCategory::Build,
                     sp.clone(),
-                    format!(
-                        "Output file extension '.{}' does not match file_type '{}'.",
-                        ext, expected_ext
-                    ),
-                    format!("Change output filename to end with '.{}'.", expected_ext),
+                    format!("Output path '{}' escapes the project directory or uses an absolute/UNC path.", s),
+                    "Use a relative output path inside the project directory (e.g. \"build/App.exe\").",
                 ));
+                PathBuf::new()
             }
         }
-        p
     } else {
         PathBuf::new()
     };
 
     // Validate icon exists & is genuinely a Windows ICO file (magic header 00 00 01 00)
     let resolved_icon = if let Some((s, sp)) = &icon {
-        let p = resolve_rel(&base_dir, s);
-        if !p.exists() {
-            bag.push(AeroError::new(
-                "E818",
-                ErrorCategory::Build,
-                sp.clone(),
-                format!("Icon file '{}' does not exist.", p.display()),
-                "Provide a valid path to an existing .ico file.",
-            ));
-            None
-        } else {
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            let valid_magic = fs::read(&p)
-                .map(|b| b.len() >= 6 && b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0)
-                .unwrap_or(false);
-            if ext != "ico" || !valid_magic {
+        match resolve_confined_rel(&base_dir, s) {
+            None => {
                 bag.push(AeroError::new(
-                    "E819",
+                    "E822",
                     ErrorCategory::Build,
                     sp.clone(),
-                    format!("File '{}' is not a valid Windows .ico icon.", p.display()),
-                    "Convert your icon to genuine Windows ICO format (header 00 00 01 00).",
+                    format!("Icon path '{}' escapes the project directory or uses an absolute/UNC path.", s),
+                    "Use a relative path inside the project directory.",
                 ));
                 None
-            } else {
-                Some(p)
+            }
+            Some(p) if !p.is_file() => {
+                bag.push(AeroError::new(
+                    "E818",
+                    ErrorCategory::Build,
+                    sp.clone(),
+                    format!("Icon file '{}' does not exist.", p.display()),
+                    "Provide a valid path to an existing .ico file.",
+                ));
+                None
+            }
+            Some(p) => {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                let valid_magic = fs::read(&p)
+                    .map(|b| b.len() >= 6 && b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0)
+                    .unwrap_or(false);
+                if ext != "ico" || !valid_magic {
+                    bag.push(AeroError::new(
+                        "E819",
+                        ErrorCategory::Build,
+                        sp.clone(),
+                        format!("File '{}' is not a valid Windows .ico icon.", p.display()),
+                        "Convert your icon to genuine Windows ICO format (header 00 00 01 00).",
+                    ));
+                    None
+                } else {
+                    Some(p)
+                }
             }
         }
     } else {
@@ -419,17 +534,29 @@ pub fn validate_arc(doc: &ArcDocument, arc_file: &Path) -> Result<ValidatedArcCo
     // Validate include directories
     let mut resolved_includes = Vec::new();
     for (dir_s, sp) in &include_dirs {
-        let p = resolve_rel(&base_dir, dir_s);
-        if !p.is_dir() {
-            bag.push(AeroError::new(
-                "E820",
-                ErrorCategory::Build,
-                sp.clone(),
-                format!("Include directory '{}' does not exist.", p.display()),
-                "Create the directory or fix the 'include' path in your .arc file.",
-            ));
-        } else {
-            resolved_includes.push(p);
+        match resolve_confined_rel(&base_dir, dir_s) {
+            Some(p) => {
+                if !p.is_dir() {
+                    bag.push(AeroError::new(
+                        "E820",
+                        ErrorCategory::Build,
+                        sp.clone(),
+                        format!("Include directory '{}' does not exist.", p.display()),
+                        "Create the directory or fix the 'include' path in your .arc file.",
+                    ));
+                } else {
+                    resolved_includes.push(p);
+                }
+            }
+            None => {
+                bag.push(AeroError::new(
+                    "E822",
+                    ErrorCategory::Build,
+                    sp.clone(),
+                    format!("Include path '{}' escapes the project directory or uses an absolute/UNC path.", dir_s),
+                    "Use a relative directory inside the project directory.",
+                ));
+            }
         }
     }
 
@@ -458,13 +585,51 @@ pub fn validate_arc(doc: &ArcDocument, arc_file: &Path) -> Result<ValidatedArcCo
     })
 }
 
-fn resolve_rel(base: &Path, raw: &str) -> PathBuf {
+fn is_safe_link_lib(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 {
+        return false;
+    }
+    if s.starts_with('/') || s.starts_with('-') || s.starts_with('@') {
+        return false;
+    }
+    if s.contains("..") || s.contains('\\') || s.contains('/') || s.contains(':') {
+        return false;
+    }
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn resolve_confined_rel(base: &Path, raw: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    if raw.is_empty() || raw.starts_with("\\\\") || raw.contains('\0') {
+        return None;
+    }
     let p = Path::new(raw);
     if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base.join(p)
+        return None;
     }
+    let mut depth: i32 = 0;
+    let mut normalized = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => return None,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+                normalized.pop();
+            }
+            Component::Normal(seg) => {
+                depth += 1;
+                normalized.push(seg);
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return None;
+    }
+    Some(base.join(normalized))
 }
 
 fn expect_str(
@@ -507,5 +672,21 @@ mod tests {
         assert!(codes.contains(&"E813")); // mode mismatch
         assert!(codes.contains(&"E816")); // missing source
         assert!(codes.contains(&"E817")); // extension mismatch
+    }
+
+    #[test]
+    fn rejects_linker_flag_injection_and_path_traversal() {
+        let src = r#"
+            source = "../outside.ar"
+            output = "C:/Windows/Temp/evil.exe"
+            file_type = "exe"
+            link = ["/OUT:hijack.exe", "@resp.txt", "user32.lib"]
+        "#;
+        let toks = ArcLexer::new("build.arc", src).tokenize().unwrap();
+        let doc = ArcParser::new("build.arc", toks).parse().unwrap();
+        let err = validate_arc(&doc, Path::new("build.arc")).unwrap_err();
+        let codes: Vec<&str> = err.errors.iter().map(|e| e.code.as_str()).collect();
+        assert!(codes.contains(&"E821"));
+        assert!(codes.contains(&"E822"));
     }
 }

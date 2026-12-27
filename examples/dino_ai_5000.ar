@@ -62,8 +62,8 @@ function main() {
     set evo = ai.evo_new(POP_SIZE as int32, 4, 2496, 16, 2483, 1)
     set n_neurons = ai.evo_neuron_count(evo)
     set n_synapses = ai.evo_synapse_count(evo)
-    print($"=== AERO 5000-NEURON DINO AI BASLADI ===")
-    print($"Her Dino Beyni: {n_neurons} gercek noron | {n_synapses} sinaps | Populasyon: {POP_SIZE} Dino")
+    print(!"=== AERO 5000-NEURON DINO AI BASLADI ===")
+    print(!"Her Dino Beyni: {n_neurons} gercek noron | {n_synapses} sinaps | Populasyon: {POP_SIZE} Dino")
     print("Kontroller: [T] 25x Turbo Egitim / 1x Normal (15sn) | [SPACE] Aninda Engel Gonder")
 
     // Per-dino state arrays
@@ -179,7 +179,7 @@ function main() {
             }
 
             set alive_count: int64 = 0
-            set best_alive_fit = -1.0
+            set best_alive_fit = -1000000.0
 
             for i in 0..POP_SIZE {
                 if dino_alive[i] == 1 {
@@ -246,7 +246,7 @@ function main() {
             // 5. All dinos crashed -> EVOLVE NEXT GENERATION automatically!
             if alive_count == 0 {
                 set new_gen = ai.evo_next_gen(evo, 0.08, 0.70)
-                print($"[GEN {new_gen}] Onceki rekor={ai.evo_best_fitness(evo)} | En fazla gecilen engel={best_cleared}")
+                print(!"[GEN {new_gen}] Onceki rekor={ai.evo_best_fitness(evo)} | En fazla gecilen engel={best_cleared}")
                 for i in 0..POP_SIZE {
                     dino_y[i] = 0.0
                     dino_vy[i] = 0.0
@@ -268,7 +268,7 @@ function main() {
         graphics.clear(win, "#060A14")
 
         // Header HUD
-        graphics.draw_text(win, 16, 14, $"AERO 5000-NEURON DINO AI  GEN {ai.evo_generation(evo)}", "#38BDF8")
+        graphics.draw_text(win, 16, 14, !"AERO 5000-NEURON DINO AI  GEN {ai.evo_generation(evo)}", "#38BDF8")
         if turbo_mode {
             graphics.draw_text(win, 650, 14, "TURBO 25X (T:1X)", "#FACC15")
         } else {
@@ -287,8 +287,8 @@ function main() {
             if dino_alive[i] == 1 { alive_now += 1 }
         }
         set next_sec = spawn_timer as int32
-        graphics.draw_text(win, 18, 308, $"ALIVE {alive_now}/{POP_SIZE}  CLEARED {best_cleared}", "#E2E8F0")
-        graphics.draw_text(win, 400, 308, $"NEXT 15S ENGEL: {next_sec}S", "#FACC15")
+        graphics.draw_text(win, 18, 308, !"ALIVE {alive_now}/{POP_SIZE}  CLEARED {best_cleared}", "#E2E8F0")
+        graphics.draw_text(win, 400, 308, !"NEXT 15S ENGEL: {next_sec}S", "#FACC15")
         if last_out > 0.5 {
             graphics.draw_text(win, 760, 308, "BRAIN: JUMP!", "#22C55E")
         } else {
@@ -325,7 +325,7 @@ function main() {
             draw_dino_sprite(win, DINO_X as int32, dy, "#FACC15", "#22C55E", leg_p, dino_y[lead_idx as int64] > 1.0)
         }
 
-        graphics.draw_text(win, 24, 574, $"SYNAPSES: {n_synapses}  /  (T) TURBO 25X-1X  /  (SPACE) ENGEL", "#64748B")
+        graphics.draw_text(win, 24, 574, !"SYNAPSES: {n_synapses}  /  (T) TURBO 25X-1X  /  (SPACE) ENGEL", "#64748B")
         graphics.present(win)
 
         if frame == 55 and not saved_preview {
@@ -340,5 +340,5 @@ function main() {
     set final_gen = ai.evo_generation(evo)
     graphics.close(win)
     ai.evo_free(evo)
-    print($"Simulasyon bitti | Gen={final_gen} | En fazla gecilen engel={best_cleared} | Toplam ziplama={total_jumps}")
+    print(!"Simulasyon bitti | Gen={final_gen} | En fazla gecilen engel={best_cleared} | Toplam ziplama={total_jumps}")
 }

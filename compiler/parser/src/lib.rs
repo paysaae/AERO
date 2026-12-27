@@ -1137,7 +1137,7 @@ impl Parser {
                         break;
                     }
                 }
-                self.expect(&TokenKind::Gt, "Expected '>' after generic type arguments.")?;
+                self.expect_gt("Expected '>' after generic type arguments.")?;
                 TypeExpr::Generic(name, args)
             } else {
                 TypeExpr::Named(name)
@@ -1163,7 +1163,7 @@ impl Parser {
     }
 
     fn parse_ternary(&mut self) -> Result<Expr, AeroError> {
-        let cond = self.parse_pipe()?;
+        let cond = self.parse_null_coalesce()?;
         if self.match_kind(&TokenKind::Question) {
             let then_expr = self.parse_expr()?;
             self.expect(&TokenKind::Colon, "Expected ':' in ternary expression (cond ? a : b).")?;
@@ -1181,9 +1181,9 @@ impl Parser {
     }
 
     fn parse_pipe(&mut self) -> Result<Expr, AeroError> {
-        let mut left = self.parse_null_coalesce()?;
+        let mut left = self.parse_comparison()?;
         while self.match_kind(&TokenKind::PipeGt) {
-            let rhs = self.parse_null_coalesce()?;
+            let rhs = self.parse_comparison()?;
             let span = left.span();
             left = match rhs {
                 Expr::Call { callee, type_args, mut args, .. } => {
@@ -1294,7 +1294,7 @@ impl Parser {
         if self.check(&TokenKind::Is) {
             return self.parse_is_query();
         }
-        let mut left = self.parse_comparison()?;
+        let mut left = self.parse_pipe()?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::EqEq => BinaryOp::Eq,
@@ -1302,7 +1302,7 @@ impl Parser {
                 _ => break,
             };
             self.advance();
-            let right = self.parse_comparison()?;
+            let right = self.parse_pipe()?;
             let span = left.span();
             left = Expr::Binary {
                 op,
@@ -1869,8 +1869,30 @@ impl Parser {
                 break;
             }
         }
-        self.expect(&TokenKind::Gt, "Expected '>'.")?;
+        self.expect_gt("Expected '>'.")?;
         Ok(args)
+    }
+
+    fn expect_gt(&mut self, msg: &str) -> Result<(), AeroError> {
+        if self.match_kind(&TokenKind::Gt) {
+            return Ok(());
+        }
+        // Split `>>` (TokenKind::Shr) into two `>` tokens for nested generics like `Box<Box<int>>`
+        if self.check(&TokenKind::Shr) {
+            let sp = self.peek().span.clone();
+            self.tokens[self.pos] = Token {
+                kind: TokenKind::Gt,
+                span: Span::new(&sp.file, sp.line, sp.column + 1, 1),
+            };
+            return Ok(());
+        }
+        Err(AeroError::new(
+            "E206",
+            ErrorCategory::Parser,
+            self.peek().span.clone(),
+            format!("{} Found {:?}.", msg, self.peek_kind()),
+            "Check generic angle brackets '<...>'.",
+        ))
     }
 
     fn scan_matching_gt(&self) -> Option<usize> {
@@ -1888,13 +1910,23 @@ impl Parser {
                         return Some(i);
                     }
                 }
+                TokenKind::Shr => {
+                    if depth <= 2 {
+                        return Some(i);
+                    }
+                    depth -= 2;
+                }
                 TokenKind::Ident(_)
                 | TokenKind::Comma
                 | TokenKind::LBracket
                 | TokenKind::RBracket
                 | TokenKind::Star
                 | TokenKind::Amp
-                | TokenKind::Question => {}
+                | TokenKind::Question
+                | TokenKind::Function
+                | TokenKind::LParen
+                | TokenKind::RParen
+                | TokenKind::Arrow => {}
                 _ => return None,
             }
             i += 1;
@@ -1967,31 +1999,69 @@ impl Parser {
             }
 
             if chars[i] == '{' {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    lit.push('{');
+                    i += 2;
+                    continue;
+                }
                 if !lit.is_empty() {
                     parts.push(Expr::StringLit(std::mem::take(&mut lit), span.clone()));
                 }
                 i += 1;
                 let mut depth = 1usize;
+                let mut in_str = false;
+                let mut escaped = false;
                 let mut expr_src = String::new();
                 while i < chars.len() && depth > 0 {
-                    if chars[i] == '{' {
+                    let ch = chars[i];
+                    if in_str {
+                        expr_src.push(ch);
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                    } else if ch == '"' {
+                        in_str = true;
+                        expr_src.push(ch);
+                    } else if ch == '{' {
                         depth += 1;
-                        expr_src.push(chars[i]);
-                    } else if chars[i] == '}' {
+                        expr_src.push(ch);
+                    } else if ch == '}' {
                         depth -= 1;
                         if depth > 0 {
-                            expr_src.push(chars[i]);
+                            expr_src.push(ch);
                         }
                     } else {
-                        expr_src.push(chars[i]);
+                        expr_src.push(ch);
                     }
                     i += 1;
+                }
+                if depth != 0 {
+                    return Err(AeroError::new(
+                        "E204",
+                        ErrorCategory::Parser,
+                        span.clone(),
+                        "Unclosed '{' in interpolated string.".to_string(),
+                        "Close the interpolation with '}' or use '{{' for a literal '{'.",
+                    ));
                 }
                 let sub_toks = aero_lexer::Lexer::new(&self.file, &expr_src)
                     .tokenize()
                     .map_err(|mut errs| errs.remove(0))?;
                 let mut sub_parser = Parser::new(&self.file, sub_toks);
                 parts.push(sub_parser.parse_expr()?);
+                if !sub_parser.is_eof() {
+                    return Err(AeroError::new(
+                        "E204",
+                        ErrorCategory::Parser,
+                        span.clone(),
+                        format!("Unexpected trailing token {:?} inside string interpolation.", sub_parser.peek_kind()),
+                        "Place a single valid expression inside '{...}'.",
+                    ));
+                }
             } else {
                 lit.push(chars[i]);
                 i += 1;

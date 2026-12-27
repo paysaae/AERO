@@ -704,6 +704,10 @@ mod win_ui {
 
     pub fn clipboard_get() -> String {
         const CF_UNICODETEXT: u32 = 13;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalSize(hmem: isize) -> usize;
+        }
         unsafe {
             if OpenClipboard(0) == 0 {
                 return String::new();
@@ -713,13 +717,17 @@ mod win_ui {
                 CloseClipboard();
                 return String::new();
             }
+            let max_u16 = (GlobalSize(hmem) / 2).min(65536);
             let ptr = GlobalLock(hmem) as *const u16;
-            if ptr.is_null() {
+            if ptr.is_null() || max_u16 == 0 {
+                if !ptr.is_null() {
+                    GlobalUnlock(hmem);
+                }
                 CloseClipboard();
                 return String::new();
             }
             let mut len = 0usize;
-            while len < 65536 && *ptr.add(len) != 0 {
+            while len < max_u16 && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);

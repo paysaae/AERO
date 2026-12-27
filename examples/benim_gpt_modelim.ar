@@ -18,12 +18,12 @@ function load_starter_pairs(gpt: int64) {
     // Eger yaninda turkce_veri.txt varsa ordan yukler, yoksa dahili cekirdek veriyi kullanir!
     if filesystem.exists(DATA_PATH) {
         set n = ai.gpt_load_dataset(gpt, DATA_PATH)
-        print($"[VERI] {DATA_PATH} dosyasindan {n} Turkce diyalog yuklendi.")
+        print(!"[VERI] {DATA_PATH} dosyasindan {n} Turkce diyalog yuklendi.")
         return
     }
     if filesystem.exists("examples/turkce_veri.txt") {
         set n = ai.gpt_load_dataset(gpt, "examples/turkce_veri.txt")
-        print($"[VERI] examples/turkce_veri.txt dosyasindan {n} Turkce diyalog yuklendi.")
+        print(!"[VERI] examples/turkce_veri.txt dosyasindan {n} Turkce diyalog yuklendi.")
         return
     }
 
@@ -86,7 +86,7 @@ function train_from_scratch() -> int64 {
 
     print("================================================================")
     print("  AERO-GPT SIFIRDAN EGITIM BASLADI (ZERO QWEN / ZERO OLLAMA!)")
-    print($"  BPE Sozluk: {vocab} token | Parametre: {params} | Veri: {pairs} diyalog")
+    print(!"  BPE Sozluk: {vocab} token | Parametre: {params} | Veri: {pairs} diyalog")
     print("================================================================")
 
     set t0 = time.perf_ns()
@@ -105,11 +105,11 @@ function train_from_scratch() -> int64 {
         set loss = ai.gpt_train(gpt, 20, 16)
         step += 20
         set elapsed = (time.perf_ns() - t0) as float64 / 1000000000.0
-        print($"  [Adim {step}/{total_steps}]  Loss: {loss}  |  Sure: {elapsed} sn")
+        print(!"  [Adim {step}/{total_steps}]  Loss: {loss}  |  Sure: {elapsed} sn")
     }
 
     ai.gpt_save(gpt, MODEL_PATH)
-    print($"[KAYDEDILDI] Kendi sifirdan modelin '{MODEL_PATH}' olarak kaydedildi!")
+    print(!"[KAYDEDILDI] Kendi sifirdan modelin '{MODEL_PATH}' olarak kaydedildi!")
     return gpt
 }
 
@@ -122,7 +122,7 @@ function main() {
             load_starter_pairs(gpt)
             set p = ai.gpt_param_count(gpt)
             set ep = ai.gpt_epoch(gpt)
-            print($"[YUKLENDI] Kendi '{MODEL_PATH}' modelin acildi! ({p} parametre, {ep} adim egitilmis)")
+            print(!"[YUKLENDI] Kendi '{MODEL_PATH}' modelin acildi! ({p} parametre, {ep} adim egitilmis)")
         }
     }
 
@@ -149,7 +149,7 @@ function main() {
         }
         if msg == "cikis" or msg == "exit" or msg == "quit" {
             ai.gpt_save(gpt, MODEL_PATH)
-            print($"AERO-GPT: Gorusuruz kanka! Modelin '{MODEL_PATH}' dosyasina kaydedildi.")
+            print(!"AERO-GPT: Gorusuruz kanka! Modelin '{MODEL_PATH}' dosyasina kaydedildi.")
             break
         }
         if msg == "/sifirla" {
@@ -162,7 +162,7 @@ function main() {
             ai.gpt_set_lr(gpt, 0.002)
             set loss = ai.gpt_train(gpt, 60, 16)
             ai.gpt_save(gpt, MODEL_PATH)
-            print($"[TAMAM] Yeni Loss: {loss} | '{MODEL_PATH}' guncellendi!")
+            print(!"[TAMAM] Yeni Loss: {loss} | '{MODEL_PATH}' guncellendi!")
             continue
         }
         if string.starts_with(msg, "/ogret ") {
@@ -179,13 +179,13 @@ function main() {
             ai.gpt_set_lr(gpt, 0.0005)
             loss = ai.gpt_train(gpt, 15, 16)
             ai.gpt_save(gpt, MODEL_PATH)
-            print($"[OGRENDI!] '{last_user_msg}' -> '{desired}' (Loss: {loss}, kaydedildi!)")
+            print(!"[OGRENDI!] '{last_user_msg}' -> '{desired}' (Loss: {loss}, kaydedildi!)")
             continue
         }
 
         last_user_msg = msg
         set reply = ai.gpt_reply(gpt, msg, 48, temp)
-        print($"BENIM-GPT: {reply}")
+        print(!"BENIM-GPT: {reply}")
     }
 
     ai.gpt_free(gpt)

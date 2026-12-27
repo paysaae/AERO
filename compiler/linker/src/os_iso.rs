@@ -144,7 +144,7 @@ gdt32_desc:
 gdt64:
     .quad 0x0000000000000000
     .quad 0x00AF9A000000FFFF   /* 0x08: 64-bit Long Mode Code (L=1) */
-    .quad 0x00AF92000000FFFF   /* 0x10: 64-bit Data */
+    .quad 0x00CF92000000FFFF   /* 0x10: 64-bit Data (L=0) */
 gdt64_desc:
     .word (gdt64_desc - gdt64 - 1)
     .quad gdt64
@@ -298,11 +298,17 @@ boot_stage2:
     addl $1024, %eax
     shll $10, %eax
     movzwl %dx, %ebx
+    cmpl $0xFF00, %ebx
+    jae .ram_cap_4g
     shll $16, %ebx
     addl %ebx, %eax
+    jc .ram_cap_4g
     testl %eax, %eax
     jz .ram_fallback
     movl %eax, 0x0518
+    jmp .ram_done
+.ram_cap_4g:
+    movl $0xFFFFF000, 0x0518   /* Saturate at ~4 GiB instead of wrapping to 0 -> 8 MiB */
     jmp .ram_done
 .ram_fallback:
     movl $0x00800000, 0x0518   /* 8 MiB safe default */
@@ -522,7 +528,7 @@ gdt32_desc:
 gdt64:
     .quad 0x0000000000000000
     .quad 0x00AF9A000000FFFF
-    .quad 0x00AF92000000FFFF
+    .quad 0x00CF92000000FFFF
 gdt64_desc:
     .word (gdt64_desc - gdt64 - 1)
     .quad gdt64

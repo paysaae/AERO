@@ -107,7 +107,7 @@ function main() {
             pts_x.push(nx)
             pts_y.push(ny)
             pts_lbl.push(0)
-            print($"+ Ornek eklendi [SINIF 0 / MAVI]: ({nx}, {ny}) | Toplam={pts_x.len()}")
+            print(!"+ Ornek eklendi [SINIF 0 / MAVI]: ({nx}, {ny}) | Toplam={pts_x.len()}")
         }
 
         if in_map and cur_right and not prev_right {
@@ -117,7 +117,7 @@ function main() {
             pts_x.push(nx)
             pts_y.push(ny)
             pts_lbl.push(1)
-            print($"+ Ornek eklendi [SINIF 1 / SARI]: ({nx}, {ny}) | Toplam={pts_x.len()}")
+            print(!"+ Ornek eklendi [SINIF 1 / SARI]: ({nx}, {ny}) | Toplam={pts_x.len()}")
         }
 
         prev_left = cur_left
@@ -128,7 +128,7 @@ function main() {
         if cur_s and not prev_s {
             ai.mlp_save(net, "benim_ai.aeromodel")
             saved_banner = 90
-            print($"Model kaydedildi: benim_ai.aeromodel (epoch={epoch}, loss={loss})")
+            print(!"Model kaydedildi: benim_ai.aeromodel (epoch={epoch}, loss={loss})")
         }
         prev_s = cur_s
 
@@ -169,7 +169,7 @@ function main() {
         graphics.clear(win, "#070B14")
         graphics.draw_rect(win, 16, 60, 548, 466, "#1E293B")
         graphics.draw_text(win, 20, 18, "AERO AI EGITIM STUDYOSU", "#38BDF8")
-        graphics.draw_text(win, 460, 18, $"EPOCH {epoch}", "#FACC15")
+        graphics.draw_text(win, 460, 18, !"EPOCH {epoch}", "#FACC15")
 
         graphics.draw_text(win, 42, 72, "IN", "#94A3B8")
         graphics.draw_text(win, 195, 72, "H1", "#94A3B8")
@@ -184,8 +184,8 @@ function main() {
         draw_decision_map(net, win, pts_x, pts_y, pts_lbl)
 
         set pct = (live_pred * 100.0) as int32
-        graphics.draw_text(win, MAP_X, 396, $"TAHMIN {pct} PCT", "#22D3EE")
-        graphics.draw_text(win, MAP_X, 424, $"VERI {pts_x.len()}", "#94A3B8")
+        graphics.draw_text(win, MAP_X, 396, !"TAHMIN {pct} PCT", "#22D3EE")
+        graphics.draw_text(win, MAP_X, 424, !"VERI {pts_x.len()}", "#94A3B8")
         graphics.draw_text(win, MAP_X, 452, "SOL 0 / SAG 1", "#FACC15")
         graphics.draw_text(win, MAP_X, 480, "S KAYDET / R SIFIRLA", "#94A3B8")
         if saved_banner > 0 {
@@ -199,7 +199,7 @@ function main() {
 
     // Pencere kapaninca egitilmis modeli otomatik kaydet
     ai.mlp_save(net, "benim_ai.aeromodel")
-    print($"Tamamlandi! Son model 'benim_ai.aeromodel' olarak kaydedildi (epoch={epoch}, loss={loss}).")
+    print(!"Tamamlandi! Son model 'benim_ai.aeromodel' olarak kaydedildi (epoch={epoch}, loss={loss}).")
     graphics.close(win)
     ai.mlp_free(net)
     ai.dataset_free(ds)
